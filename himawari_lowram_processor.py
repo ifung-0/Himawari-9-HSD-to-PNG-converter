@@ -107,17 +107,13 @@ except KeyboardInterrupt:
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-APP_VERSION = "2026.07.04.01"
+APP_VERSION = "2026.06.17.08"
 APP_DISPLAY_NAME = "Himawari-8/9 Low-RAM Processor"
 USER_URL = "https://noaa-himawari9.s3.amazonaws.com/AHI-L1b-FLDK/2024/07/25/0400/HS_H09_20240725_0400_B01_FLDK_R10_S0110.DAT.bz2"
 MODE = "Single Image"  # "Single Image" or "Timelapse"
 COMPOSITE_CHOICE = "True Color Reproduction Image"
 SATELLITE_LAYER_MODE = "standard"
-# The optional "live" and "hd" satellite layers were removed. Only the standard
-# layer remains, so this is a single-item tuple. The satellite_layer_mode config
-# field is kept (for backward-compatible loading of old settings/presets) but any
-# legacy value is collapsed to "standard" by normalized_satellite_layer_mode.
-SATELLITE_LAYER_MODES = ("standard",)
+SATELLITE_LAYER_MODES = ("standard", "live", "hd")
 
 HOURS_BACK = 72
 INTERVAL_MINUTES = 20
@@ -147,59 +143,17 @@ ADD_CROSSHAIR = False
 CROSSHAIR_TYPE = "target"
 CROSSHAIR_COLOR = "#7c3cff"
 ZOOM_EARTH_STYLE = False
-# Overlay drawing is resolution-aware: the user's border width and label size are
-# treated as a "visual weight" defined at OVERLAY_REFERENCE_DIM pixels and scaled
-# up for larger images, so a 16 px label / 1 px border is not invisibly small on a
-# 22000 px native full-disk. Images at or below the reference are left unchanged
-# (scale clamped to >= 1.0), so existing flat-map output looks the same.
-OVERLAY_REFERENCE_DIM = 3000
-OVERLAY_MAX_RENDER_SCALE = 24.0
-FLAT_MAP_INVALID_FILL = (18, 42, 66)  # deep ocean blue: off-disk pixels read as sea, not dead gray
+FLAT_MAP_INVALID_FILL = (30, 34, 40)  # neutral mid-dark gray: bright enough to read as "ocean" not "black" against the disk
 FLAT_MAP_SOURCE_VALID_MIN = 1.0e-6
-# Zoom Earth-style basemap. These are used for the areas the satellite cannot see
-# (outside the disk / beyond the useful limb). They are a natural, coloured world
-# map - deep blue ocean and green/tan land - so those regions look like a real map
-# instead of a dull gray patch ("some places have no colour"). Kept a touch muted
-# so the live satellite footprint still visibly pops against them.
-FLAT_MAP_BASEMAP_OCEAN = (16, 40, 64)  # deep blue ocean
-FLAT_MAP_BASEMAP_LAND = (74, 96, 58)  # muted green land
-FLAT_MAP_BASEMAP_COAST = (140, 150, 120)  # soft sandy coastline
+FLAT_MAP_BASEMAP_OCEAN = (30, 34, 40)  # neutral mid-dark gray-blue basemap: recedes but doesn't look black; minimal blue cast
+FLAT_MAP_BASEMAP_LAND = (60, 72, 60)
+FLAT_MAP_BASEMAP_COAST = (122, 134, 126)
 FLAT_MAP_LIMB_FADE_FRACTION = 0.05
 FLAT_MAP_LIMB_FADE_MIN_PX = 8
 FLAT_MAP_LIMB_FADE_MAX_PX = 240
 FLAT_MAP_ZOOM_OVERLAY_OPACITY = 200
 FLAT_MAP_ZOOM_CROSSHAIR_OPACITY_SCALE = 0.78
-SATELLITE_LAYER_BORDER_COLOR = "#00ff00"  # default green used by the border-colour picker (the live/HD layers that also used it were removed)
-# Typhoon / tropical-cyclone track overlay. Off by default; when enabled the
-# processor draws the past track, current position and forecast track for any
-# active storm whose data falls inside the rendered map (see draw_typhoon_tracks).
-ADD_TYPHOON_TRACKS = False
-TYPHOON_TRACK_COLOR = "#ff3b3b"  # default track/label colour (bright red)
-# "auto"  -> look for a local himawari_typhoon_tracks.json, then (best effort) a
-#            public feed. Set to a file path, a folder, or an http(s) URL to
-#            override. Empty string behaves like "auto".
-TYPHOON_DATA_SOURCE = "auto"
-TYPHOON_TRACKS_FILENAME = "himawari_typhoon_tracks.json"
-# A track point counts as "current" for a scan when it is within this many hours
-# of the scan time; storms with no point inside the window are not drawn.
-TYPHOON_MATCH_WINDOW_HOURS = 9.0
-# Best-effort public feed used only when typhoon_data_source is "auto"/empty and
-# no local file is present. Network failures are swallowed (the overlay simply
-# does not draw), so a missing/blocked feed never breaks a render.
-TYPHOON_REMOTE_FEED_URL = "https://www.gdacs.org/gdacsapi/api/events/geteventlist/MAP?eventtypes=TC"
-TYPHOON_REMOTE_TIMEOUT_SECONDS = 12
-# Saffir-Simpson-style intensity colours keyed by 1-min sustained wind (knots).
-# Used to tint the current-position marker so stronger storms read as "hotter".
-TYPHOON_INTENSITY_COLORS = (
-    (137, "#c800ff"),  # >= 137 kt: violent typhoon / Cat 5
-    (113, "#ff2b2b"),  # 113-136 kt: very strong typhoon / Cat 4
-    (96, "#ff7f0e"),   # 96-112 kt: Cat 3
-    (83, "#ffb000"),   # 83-95 kt: Cat 2
-    (64, "#ffd21e"),   # 64-82 kt: Cat 1 / typhoon
-    (48, "#4cd964"),   # 48-63 kt: severe tropical storm
-    (34, "#34c7d6"),   # 34-47 kt: tropical storm
-    (0, "#9aa7b4"),    # < 34 kt: tropical depression
-)
+SATELLITE_LAYER_BORDER_COLOR = "#00ff00"  # bright green border for the live/hd satellite layers
 FLAT_MAP_DIRECT_SAMPLE_CHUNK = 256
 GPU_CUSTOM_COMPOSITE_MAX_CHUNK_EDGE = 512
 GPU_CUSTOM_COMPOSITE_MAX_CHUNK_PIXELS = 262_144
@@ -239,6 +193,29 @@ FLAT_MIN_LON = 80.0
 FLAT_MAX_LON = 200.0
 FLAT_RESOLUTION_DEG = 0.05
 MAX_FLAT_MAP_PIXELS = 30_000_000
+# Flat-map quality presets. Each entry is (display_name, deg/px); smaller deg =
+# finer/higher resolution. deg values are unique so round-tripping a level by
+# its resolution is unambiguous.
+OUTPUT_QUALITY_LEVELS: tuple[tuple[str, float], ...] = (
+    ("Standard", 0.05),
+    ("High", 0.03),
+    ("Very High", 0.015),
+    ("Ultra High", 0.01),
+    ("Native 1 km (very large)", 0.009),
+    ("Native 0.5 km (extreme, GeoTIFF)", 0.005),
+)
+# Display name shown when the resolution does not match a named preset.
+CUSTOM_QUALITY_LABEL = "Custom"
+# ProcessorConfig field default for flat-map resampling.
+FLAT_MAP_INTERPOLATION = "bilinear"
+# RAM tiers (GiB) -> auto flat-map pixel budget. Order matters: first tier whose
+# ram_limit_gb is exceeded wins.
+FLAT_MAP_BUDGET_TIERS: tuple[tuple[float, int], ...] = (
+    (4.0, 30_000_000),
+    (8.0, 80_000_000),
+    (16.0, 200_000_000),
+)
+FLAT_MAP_BUDGET_MAX = 400_000_000
 WEB_MERCATOR_MAX_LAT = 85.05112878
 WEB_MERCATOR_PROJ4 = (
     "+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 "
@@ -382,58 +359,6 @@ AREA_PRESET_ORDER = (
     AREA_PRESET_FULL_DISK,
     *[name for name in AREA_PRESETS if name != AREA_PRESET_FULL_DISK_FLAT],
 )
-
-# ---------------------------------------------------------------------------
-# Output quality (flat-map resolution) presets. A friendly, front-of-house
-# control: higher quality -> higher resolution (finer degrees-per-pixel -> more
-# detail, larger file, slower). It drives flat_resolution_deg, which is still the
-# single source of truth the pipeline reads, so picking a quality simply fills the
-# resolution and editing the resolution by hand switches quality to "Custom".
-# Native (round-disk) output is always at the satellite's full sensor resolution
-# (already the highest quality), so this control affects flat / Zoom Earth maps.
-# ---------------------------------------------------------------------------
-OUTPUT_QUALITY_CUSTOM = "Custom (manual deg)"
-# (label, flat_resolution_deg). Ordered low -> high quality.
-OUTPUT_QUALITY_LEVELS: tuple[tuple[str, float], ...] = (
-    ("Draft (fastest)", 0.16),
-    ("Low", 0.10),
-    ("Standard", 0.05),
-    ("High", 0.03),
-    ("Ultra (slowest)", 0.02),
-)
-OUTPUT_QUALITY_DEFAULT = "Standard"
-OUTPUT_QUALITY_DEG = {name: deg for name, deg in OUTPUT_QUALITY_LEVELS}
-
-
-def output_quality_names() -> tuple[str, ...]:
-    """Ordered names shown in the Output Quality dropdown (Custom last)."""
-    return (*[name for name, _deg in OUTPUT_QUALITY_LEVELS], OUTPUT_QUALITY_CUSTOM)
-
-
-def output_quality_resolution_deg(name: str) -> float | None:
-    """Flat-map degrees-per-pixel for a quality level, or None for Custom/unknown."""
-    return OUTPUT_QUALITY_DEG.get(str(name).strip())
-
-
-def output_quality_for_resolution(resolution_deg: float) -> str:
-    """Nearest quality label for a resolution, so the dropdown reflects a manual deg.
-
-    Returns Custom when the value does not match a preset closely.
-    """
-    try:
-        value = float(resolution_deg)
-    except (TypeError, ValueError):
-        return OUTPUT_QUALITY_CUSTOM
-    for name, deg in OUTPUT_QUALITY_LEVELS:
-        if abs(deg - value) <= 1.0e-6:
-            return name
-    return OUTPUT_QUALITY_CUSTOM
-
-
-def _format_resolution_deg(resolution_deg: float) -> str:
-    """Compact string for a degrees-per-pixel value (no trailing float noise)."""
-    return f"{float(resolution_deg):g}"
-
 
 # ---------------------------------------------------------------------------
 # In-app updater. Pulls the default branch of the public GitHub repository,
@@ -828,9 +753,9 @@ class ProcessorConfig:
     flat_min_lon: float = FLAT_MIN_LON
     flat_max_lon: float = FLAT_MAX_LON
     flat_resolution_deg: float = FLAT_RESOLUTION_DEG
-    # Friendly flat-map quality selector; drives flat_resolution_deg in the UIs.
-    # "Custom (manual deg)" means the user set the resolution by hand.
-    output_quality: str = OUTPUT_QUALITY_DEFAULT
+    output_quality: str = "Standard"
+    max_flat_map_pixels: int = 0
+    flat_map_interpolation: str = FLAT_MAP_INTERPOLATION
     max_safe_png_pixels: int = MAX_SAFE_PNG_PIXELS
     ram_limit_gb: float = RAM_LIMIT_GB
     dask_chunk_size: str = DASK_CHUNK_SIZE
@@ -840,14 +765,6 @@ class ProcessorConfig:
     overlay_theme: str = OVERLAY_THEME
     map_label_color: str = MAP_LABEL_COLOR
     night_boundary_color: str = NIGHT_BOUNDARY_COLOR
-    # When True (default) the "live"/"hd" satellite layers force their own
-    # flat + Zoom Earth look (see layer_defaults_config). The multi-style batch
-    # sets this False so each cell can pick its own projection while still using
-    # the layer's enhancement + live data source.
-    layer_style_presets: bool = True
-    add_typhoon_tracks: bool = ADD_TYPHOON_TRACKS
-    typhoon_track_color: str = TYPHOON_TRACK_COLOR
-    typhoon_data_source: str = TYPHOON_DATA_SOURCE
 
 
 ProgressCallback = Callable[[str, int | None, int | None], None]
@@ -1614,6 +1531,123 @@ def flat_map_tile_lonlat(area: AreaDefinition, y_offset: int, height: int, x_off
     return np.asarray(lon, dtype=np.float64), np.asarray(lat, dtype=np.float64)
 
 
+def _source_block_ndarray(source_data, block_slice) -> np.ndarray:
+    """Materialise a rectangular source slice as a dense float32 ndarray."""
+    source_slice = source_data[block_slice]
+    if isinstance(source_slice, da.Array):
+        source_slice = source_slice.compute(scheduler="synchronous")
+    return np.asarray(source_slice, dtype=np.float32)
+
+
+def _sample_source_tile_nearest(
+    source_data,
+    rows: np.ndarray,
+    cols: np.ndarray,
+    finite: np.ndarray,
+    source_height: int,
+    source_width: int,
+) -> np.ndarray:
+    neighbours_r = np.rint(rows).astype(np.int64)
+    neighbours_c = np.rint(cols).astype(np.int64)
+    valid = (
+        finite
+        & (neighbours_r >= 0)
+        & (neighbours_r < source_height)
+        & (neighbours_c >= 0)
+        & (neighbours_c < source_width)
+    )
+    shape = rows.shape
+    output = np.full(shape, np.nan, dtype=np.float32)
+    if not np.any(valid):
+        return output
+    valid_r = neighbours_r[valid]
+    valid_c = neighbours_c[valid]
+    row_min, row_max = int(valid_r.min()), int(valid_r.max()) + 1
+    col_min, col_max = int(valid_c.min()), int(valid_c.max()) + 1
+    block = _source_block_ndarray(source_data, (slice(row_min, row_max), slice(col_min, col_max)))
+    output[valid] = block[valid_r - row_min, valid_c - col_min]
+    return output
+
+
+def _sample_source_tile_bilinear(
+    source_data,
+    rows: np.ndarray,
+    cols: np.ndarray,
+    finite: np.ndarray,
+    source_height: int,
+    source_width: int,
+) -> np.ndarray:
+    """NaN-aware 2x2 bilinear sampling.
+
+    For each valid target pixel the four surrounding source pixels are weighted
+    by their barycentric distances. Any NaN neighbour is dropped and the weights
+    of the surviving neighbours are renormalised; if every neighbour is NaN the
+    pixel is left NaN so it can fall through to the basemap/fill path instead of
+    quietly guessing a value.
+    """
+    # Guard against NaN coords (off-disk pixels) so the float->int casts below
+    # never emit "invalid value encountered" warnings. Their validity is decided
+    # by the ``finite`` mask, so substituting 0 here is harmless.
+    safe_rows = np.where(finite, rows, 0.0)
+    safe_cols = np.where(finite, cols, 0.0)
+    row0 = np.floor(safe_rows).astype(np.int64)
+    col0 = np.floor(safe_cols).astype(np.int64)
+    row1 = row0 + 1
+    col1 = col0 + 1
+    valid = (
+        finite
+        & (row0 >= 0)
+        & (row1 < source_height)
+        & (col0 >= 0)
+        & (col1 < source_width)
+    )
+    output = np.full(rows.shape, np.nan, dtype=np.float32)
+    if not np.any(valid):
+        return output
+
+    r0 = row0[valid]
+    c0 = col0[valid]
+    r1 = row1[valid]
+    c1 = col1[valid]
+    dy = (rows[valid] - r0.astype(np.float64))
+    dx = (cols[valid] - c0.astype(np.float64))
+
+    row_min, row_max = int(r0.min()), int(r1.max()) + 1
+    col_min, col_max = int(c0.min()), int(c1.max()) + 1
+    block = _source_block_ndarray(
+        source_data,
+        (slice(row_min, row_max), slice(col_min, col_max)),
+    )
+    v00 = block[r0 - row_min, c0 - col_min]
+    v01 = block[r0 - row_min, c1 - col_min]
+    v10 = block[r1 - row_min, c0 - col_min]
+    v11 = block[r1 - row_min, c1 - col_min]
+
+    w00 = (1.0 - dy) * (1.0 - dx)
+    w01 = (1.0 - dy) * dx
+    w10 = dy * (1.0 - dx)
+    w11 = dy * dx
+    m00 = np.isfinite(v00)
+    m01 = np.isfinite(v01)
+    m10 = np.isfinite(v10)
+    m11 = np.isfinite(v11)
+    weight_sum = (
+        np.where(m00, w00, 0.0)
+        + np.where(m01, w01, 0.0)
+        + np.where(m10, w10, 0.0)
+        + np.where(m11, w11, 0.0)
+    )
+    value_sum = (
+        np.where(m00, w00 * v00, 0.0)
+        + np.where(m01, w01 * v01, 0.0)
+        + np.where(m10, w10 * v10, 0.0)
+        + np.where(m11, w11 * v11, 0.0)
+    )
+    sampled = np.where(weight_sum > 0.0, value_sum / np.maximum(weight_sum, np.finfo(np.float32).eps), np.nan)
+    output[valid] = sampled.astype(np.float32, copy=False)
+    return output
+
+
 def sample_source_band_tile(
     source_data,
     source_area: AreaDefinition,
@@ -1622,34 +1656,26 @@ def sample_source_band_tile(
     height: int,
     x_offset: int,
     width: int,
+    interpolation: str = "nearest",
 ) -> np.ndarray:
     lon, lat = flat_map_tile_lonlat(target_area, y_offset, height, x_offset, width)
     cols, rows = source_area.get_array_coordinates_from_lonlat(lon, lat)
-    rows = np.broadcast_to(np.asarray(np.rint(rows), dtype=np.int64), (height, width))
-    cols = np.broadcast_to(np.asarray(np.rint(cols), dtype=np.int64), (height, width))
-    valid = (
+    rows = np.broadcast_to(np.asarray(rows, dtype=np.float64), (height, width))
+    cols = np.broadcast_to(np.asarray(cols, dtype=np.float64), (height, width))
+    finite = (
         np.isfinite(lon)
         & np.isfinite(lat)
-        & (rows >= 0)
-        & (rows < int(source_area.height))
-        & (cols >= 0)
-        & (cols < int(source_area.width))
+        & np.isfinite(rows)
+        & np.isfinite(cols)
     )
-    output = np.full((height, width), np.nan, dtype=np.float32)
-    if not np.any(valid):
-        return output
-
-    valid_rows = rows[valid]
-    valid_cols = cols[valid]
-    row_min, row_max = int(valid_rows.min()), int(valid_rows.max()) + 1
-    col_min, col_max = int(valid_cols.min()), int(valid_cols.max()) + 1
-    source_slice = source_data[row_min:row_max, col_min:col_max]
-    if isinstance(source_slice, da.Array):
-        source_slice = source_slice.compute(scheduler="synchronous")
-    source_block = np.asarray(source_slice, dtype=np.float32)
-    sampled = source_block[valid_rows - row_min, valid_cols - col_min]
-    output[valid] = sampled
-    return output
+    mode = "bilinear" if str(interpolation).strip().lower() == "bilinear" else "nearest"
+    if mode == "bilinear":
+        return _sample_source_tile_bilinear(
+            source_data, rows, cols, finite, int(source_area.height), int(source_area.width)
+        )
+    return _sample_source_tile_nearest(
+        source_data, rows, cols, finite, int(source_area.height), int(source_area.width)
+    )
 
 
 def direct_flat_map_sample_band(source: xr.DataArray, target_area: AreaDefinition, chunk_size: int = FLAT_MAP_DIRECT_SAMPLE_CHUNK) -> xr.DataArray:
@@ -3500,10 +3526,21 @@ def normalized_map_view(value: str | None) -> str:
 
 
 def normalized_satellite_layer_mode(value: str | None) -> str:
-    # The live/HD satellite layers were removed; only the standard layer remains.
-    # Any value (including legacy "live"/"hd"/"zoom_earth" from an old saved config
-    # or preset) collapses to "standard" so those files still load and run.
-    return "standard"
+    raw_value = SATELLITE_LAYER_MODE if value is None else str(value)
+    normalized = raw_value.strip().lower().replace("-", "_").replace(" ", "_")
+    aliases = {
+        "normal": "standard",
+        "default": "standard",
+        "realtime": "live",
+        "real_time": "live",
+        "latest": "live",
+        "latest_himawari": "live",
+        "high_definition": "hd",
+        "high_def": "hd",
+        "zoom_earth": "hd",
+        "zoom_earth_style": "hd",
+    }
+    return aliases.get(normalized, normalized)
 
 
 def is_live_satellite_layer(config: ProcessorConfig) -> bool:
@@ -3541,16 +3578,14 @@ def satellite_layer_map_label_size(value: object) -> int:
 
 def layer_defaults_config(config: ProcessorConfig) -> ProcessorConfig:
     mode = normalized_satellite_layer_mode(config.satellite_layer_mode)
-    normalized = config if config.satellite_layer_mode == mode else replace(config, satellite_layer_mode=mode)
-    if mode == "standard" or mode not in SATELLITE_LAYER_MODES:
-        return normalized
-    if not getattr(config, "layer_style_presets", True):
-        # The multi-style batch (and any advanced caller) manages projection and
-        # overlay styling itself. Only the enhancement + live data-source
-        # semantics still follow the satellite-layer mode; nothing else is forced.
-        return normalized
+    if mode == "standard":
+        if config.satellite_layer_mode == mode:
+            return config
+        return replace(config, satellite_layer_mode=mode)
+    if mode not in SATELLITE_LAYER_MODES:
+        return config
     return replace(
-        normalized,
+        config,
         satellite_layer_mode=mode,
         composite_choice="True Color Reproduction Image",
         map_view="flat",
@@ -3708,42 +3743,6 @@ def flat_map_resolution_meters(resolution_deg: float) -> float:
     return finite_float(resolution_deg, "Flat map resolution") * WEB_MERCATOR_METERS_PER_DEGREE
 
 
-def flat_resolution_for_budget(
-    min_lat: float,
-    max_lat: float,
-    min_lon: float,
-    max_lon: float,
-    resolution_deg: float,
-    max_pixels: int = MAX_FLAT_MAP_PIXELS,
-) -> tuple[float, bool]:
-    """Coarsen ``resolution_deg`` until the flat map fits ``max_pixels``.
-
-    Returns ``(effective_deg, was_adjusted)``. Used by the friendly Output
-    Quality control (GUI/CLI/TUI) so a chosen quality level never produces an
-    over-budget, unrunnable flat map for the current region. A manually typed
-    resolution is intentionally *not* passed through this (the user gets a clear
-    error instead), matching the GUI behaviour.
-    """
-    try:
-        deg = float(resolution_deg)
-    except (TypeError, ValueError):
-        return resolution_deg, False
-    if deg <= 0:
-        return deg, False
-    original = deg
-    try:
-        for _ in range(24):
-            height, width = flat_map_shape(min_lat, max_lat, min_lon, max_lon, deg)
-            if width * height <= max_pixels:
-                break
-            deg *= 1.25
-        else:
-            return deg, deg != original
-    except Exception:
-        return resolution_deg, False
-    return deg, abs(deg - original) > 1.0e-12
-
-
 def web_mercator_extent(min_lat: float, max_lat: float, min_lon: float, max_lon: float) -> tuple[float, float, float, float]:
     min_lat = finite_float(min_lat, "Flat map min latitude")
     max_lat = finite_float(max_lat, "Flat map max latitude")
@@ -3785,6 +3784,105 @@ def checked_flat_map_parameters(config: ProcessorConfig) -> tuple[float, float, 
             f"Increase resolution degrees or shrink bounds to stay under {MAX_FLAT_MAP_PIXELS:,} pixels."
         )
     return min_lat, max_lat, min_lon, max_lon, resolution_deg, height, width
+
+
+def flat_map_pixel_budget(config: ProcessorConfig) -> int:
+    """Return the effective flat-map pixel budget for a config.
+
+    An explicit ``max_flat_map_pixels > 0`` wins. Otherwise the budget is picked
+    from the RAM tier that ``ram_limit_gb`` exceeds. Invalid/zero values fall back
+    to ``MAX_FLAT_MAP_PIXELS`` (the safe legacy floor) so old behaviour is kept.
+    """
+    explicit = getattr(config, "max_flat_map_pixels", 0)
+    try:
+        explicit_value = int(explicit)
+    except (TypeError, ValueError):
+        explicit_value = 0
+    if explicit_value > 0:
+        return explicit_value
+
+    try:
+        ram = float(getattr(config, "ram_limit_gb", 0.0))
+    except (TypeError, ValueError):
+        ram = 0.0
+    if not np.isfinite(ram) or ram <= 0.0:
+        return int(MAX_FLAT_MAP_PIXELS)
+    for tier_gb, budget in FLAT_MAP_BUDGET_TIERS:
+        if ram < tier_gb:
+            return int(budget)
+    return int(FLAT_MAP_BUDGET_MAX)
+
+
+def flat_resolution_for_budget(
+    min_lat: float,
+    max_lat: float,
+    min_lon: float,
+    max_lon: float,
+    resolution_deg: float,
+    max_pixels: int = MAX_FLAT_MAP_PIXELS,
+) -> tuple[float, bool]:
+    """Coarsen a flat-map resolution so the crop fits within ``max_pixels``.
+
+    Returns ``(resolution_deg, adjusted)`` where ``adjusted`` is True if the
+    resolution was changed (coarsened) to stay in budget. Uses discrete steps so
+    neighbours can snap to a named quality preset when they call
+    ``output_quality_for_resolution`` afterwards.
+    """
+    budget = max(1, int(max_pixels))
+    resolution = finite_float(resolution_deg, "Flat map resolution")
+    if resolution <= 0:
+        raise ValueError("Flat map resolution must be positive.")
+    height, width = flat_map_shape(min_lat, max_lat, min_lon, max_lon, resolution)
+    if height * width <= budget:
+        return resolution, False
+
+    adjusted = False
+    current = resolution
+    grid = 0.005
+    while current < 1.0:
+        current = round((current + grid) * 1.0e6) / 1.0e6
+        height, width = flat_map_shape(min_lat, max_lat, min_lon, max_lon, current)
+        if height * width <= budget:
+            adjusted = True
+            break
+    else:
+        # Even the coarsest loop guard is exceeded; return the loosest tried value.
+        current = min(1.0, current)
+        adjusted = True
+    return current, adjusted
+
+
+def _format_resolution_deg(deg: float) -> str:
+    """Render a deg/px resolution without trailing zeros (e.g. 0.05 -> '0.05')."""
+    return format(float(deg), ".6f").rstrip("0").rstrip(".") if float(deg) else str(deg)
+
+
+def output_quality_names() -> list[str]:
+    """Ordered display names for the flat-map quality presets."""
+    return [name for name, _deg in OUTPUT_QUALITY_LEVELS]
+
+
+def output_quality_resolution_deg(name: str | None) -> float | None:
+    """Return the deg/px for a named quality preset, or None if unknown/Custom."""
+    if not name:
+        return None
+    cleaned = str(name).strip()
+    for preset_name, deg in OUTPUT_QUALITY_LEVELS:
+        if preset_name == cleaned:
+            return float(deg)
+    return None
+
+
+def output_quality_for_resolution(deg: object) -> str:
+    """Return the preset name exactly matching ``deg``, else 'Custom'."""
+    try:
+        value = float(deg)
+    except (TypeError, ValueError):
+        return CUSTOM_QUALITY_LABEL
+    for preset_name, preset_deg in OUTPUT_QUALITY_LEVELS:
+        if float(preset_deg) == value:
+            return preset_name
+    return CUSTOM_QUALITY_LABEL
 
 
 def validate_flat_map_settings(config: ProcessorConfig) -> None:
@@ -4028,13 +4126,7 @@ def parse_rgb_color(value: str) -> tuple[int, int, int]:
 
 
 def functional_map_overlay_enabled(config: ProcessorConfig) -> bool:
-    return bool(
-        config.add_border_lines
-        or config.add_map_labels
-        or config.add_night_boundary
-        or config.add_crosshair
-        or getattr(config, "add_typhoon_tracks", False)
-    )
+    return bool(config.add_border_lines or config.add_map_labels or config.add_night_boundary or config.add_crosshair)
 
 
 def flat_map_visual_style_enabled(config: ProcessorConfig) -> bool:
@@ -4134,51 +4226,10 @@ def draw_text_with_halo(
     draw.multiline_text((x, y), text, font=font, fill=fill, align="center", anchor="mm", spacing=spacing)
 
 
-def overlay_render_scale(area) -> float:
-    """Resolution-aware multiplier for overlay line widths and label sizes.
-
-    The user's border width / label size are visual weights defined at
-    OVERLAY_REFERENCE_DIM pixels. On a much larger raster (e.g. the 22000 px native
-    full disk) a raw 1 px line or 16 px label is sub-pixel once the image is viewed
-    scaled down, which is why labels/borders looked "missing". Scaling by
-    max(width, height) / OVERLAY_REFERENCE_DIM keeps them visible at any output
-    size. Clamped to >= 1.0 so images at/under the reference are unchanged.
-    """
-    try:
-        longest = max(int(area.width), int(area.height))
-    except Exception:
-        return 1.0
-    if longest <= 0:
-        return 1.0
-    scale = longest / float(OVERLAY_REFERENCE_DIM)
-    return float(min(OVERLAY_MAX_RENDER_SCALE, max(1.0, scale)))
-
-
-def scaled_label_size(base_size: int, area) -> int:
-    """User label size scaled for the output resolution (see overlay_render_scale)."""
-    try:
-        base = validated_map_label_size(base_size)
-    except ValueError:
-        base = MAP_LABEL_SIZE
-    return max(MAP_LABEL_SIZE_MIN, int(round(base * overlay_render_scale(area))))
-
-
-def scaled_border_width(base_width: float, area) -> float:
-    """User border width scaled for the output resolution (see overlay_render_scale)."""
-    try:
-        base = positive_finite_float(base_width, "Border line width")
-    except ValueError:
-        base = BORDER_LINE_WIDTH
-    return float(base * overlay_render_scale(area))
-
-
 def map_label_font(size: int):
     from PIL import ImageFont
 
-    # The UI caps the *chosen* size at MAP_LABEL_SIZE_MAX, but the resolution-scaled
-    # size passed here can legitimately be much larger on a big raster, so only clamp
-    # to a sane absolute ceiling that the font engine can render.
-    font_size = max(MAP_LABEL_SIZE_MIN, min(4000, int(size)))
+    font_size = max(MAP_LABEL_SIZE_MIN, min(MAP_LABEL_SIZE_MAX, int(size)))
     font_candidates = (
         "arial.ttf",
         "Arial.ttf",
@@ -4207,9 +4258,10 @@ def draw_zoom_earth_labels(
     from PIL import ImageDraw, ImageFont
 
     draw = ImageDraw.Draw(image, "RGBA")
-    # Scale the chosen size for the output resolution so labels stay legible on a
-    # huge native full-disk raster (where a raw 16 px label would be sub-pixel).
-    size = scaled_label_size(label_size, area)
+    try:
+        size = validated_map_label_size(label_size)
+    except ValueError:
+        size = MAP_LABEL_SIZE
     font = map_label_font(size)
     halo_width = max(1, int(round(size / 7.0)))
     for label, lat, lon, kind in ZOOM_EARTH_LABEL_POINTS:
@@ -4222,494 +4274,6 @@ def draw_zoom_earth_labels(
             # Keep the land/water opacity difference but use the themed colour.
             fill = (*label_color, 235) if kind == "land" else (*label_color, 210)
         draw_text_with_halo(draw, point, label, font, fill, halo_width=halo_width)
-
-
-# ---------------------------------------------------------------------------
-# Typhoon / tropical-cyclone track overlay
-# ---------------------------------------------------------------------------
-@dataclass(frozen=True)
-class TyphoonTrackPoint:
-    """A single fix (observed or forecast) on a tropical-cyclone track."""
-
-    time: datetime | None
-    lat: float
-    lon: float
-    wind_kt: float | None = None
-    pressure_hpa: float | None = None
-    category: str | None = None
-    forecast: bool = False
-
-
-@dataclass(frozen=True)
-class TyphoonTrack:
-    """A storm's full track: past fixes, the current fix, and forecast fixes."""
-
-    name: str
-    identifier: str
-    basin: str
-    points: tuple[TyphoonTrackPoint, ...]
-
-
-def _typhoon_parse_time(value: object) -> datetime | None:
-    """Parse a variety of timestamp encodings into an aware UTC datetime."""
-    if value is None or value == "":
-        return None
-    if isinstance(value, datetime):
-        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-    if isinstance(value, (int, float)):
-        # Epoch seconds (GDACS and several feeds emit milliseconds).
-        seconds = float(value)
-        if seconds > 1.0e11:
-            seconds /= 1000.0
-        try:
-            return datetime.fromtimestamp(seconds, tz=UTC)
-        except (OverflowError, OSError, ValueError):
-            return None
-    text = str(value).strip()
-    if not text:
-        return None
-    normalized = text.replace("Z", "+00:00")
-    for candidate in (normalized, text):
-        try:
-            parsed = datetime.fromisoformat(candidate)
-            return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
-        except ValueError:
-            continue
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y%m%d%H%M", "%Y%m%d%H", "%Y-%m-%dT%H:%M:%S"):
-        try:
-            return datetime.strptime(text, fmt).replace(tzinfo=UTC)
-        except ValueError:
-            continue
-    return None
-
-
-def _typhoon_float(value: object) -> float | None:
-    if value is None or value == "":
-        return None
-    try:
-        result = float(value)
-    except (TypeError, ValueError):
-        return None
-    return result if math.isfinite(result) else None
-
-
-def typhoon_intensity_color(wind_kt: float | None, category: str | None = None) -> tuple[int, int, int]:
-    """Pick a Saffir-Simpson-style marker colour from sustained wind (knots).
-
-    Falls back to a coarse category-name lookup when wind speed is unavailable,
-    and to the tropical-depression colour when nothing is known.
-    """
-    wind = _typhoon_float(wind_kt)
-    if wind is not None:
-        for threshold, hex_color in TYPHOON_INTENSITY_COLORS:
-            if wind >= threshold:
-                return parse_rgb_color(hex_color)
-    if category:
-        text = str(category).strip().lower()
-        keyword_colors = (
-            (("violent", "super"), "#c800ff"),
-            (("very strong", "cat 4", "category 4"), "#ff2b2b"),
-            (("cat 3", "category 3"), "#ff7f0e"),
-            (("cat 2", "category 2"), "#ffb000"),
-            (("typhoon", "hurricane", "cat 1", "category 1"), "#ffd21e"),
-            (("severe tropical storm", "sts"), "#4cd964"),
-            (("tropical storm", "ts"), "#34c7d6"),
-            (("depression", "td", "low", "remnant"), "#9aa7b4"),
-        )
-        for keywords, hex_color in keyword_colors:
-            if any(word in text for word in keywords):
-                return parse_rgb_color(hex_color)
-    return parse_rgb_color(TYPHOON_INTENSITY_COLORS[-1][1])
-
-
-def _typhoon_points_from_list(raw_points: object, forecast: bool) -> list[TyphoonTrackPoint]:
-    points: list[TyphoonTrackPoint] = []
-    if not isinstance(raw_points, list):
-        return points
-    for entry in raw_points:
-        if not isinstance(entry, dict):
-            continue
-        lat = _typhoon_float(entry.get("lat", entry.get("latitude")))
-        lon = _typhoon_float(entry.get("lon", entry.get("lng", entry.get("longitude"))))
-        if lat is None or lon is None:
-            continue
-        points.append(
-            TyphoonTrackPoint(
-                time=_typhoon_parse_time(entry.get("time", entry.get("timestamp", entry.get("date")))),
-                lat=lat,
-                lon=lon,
-                wind_kt=_typhoon_float(entry.get("wind_kt", entry.get("wind", entry.get("max_wind")))),
-                pressure_hpa=_typhoon_float(entry.get("pressure_hpa", entry.get("pressure", entry.get("mslp")))),
-                category=(str(entry.get("category")).strip() if entry.get("category") else None),
-                forecast=bool(entry.get("forecast", forecast)),
-            )
-        )
-    return points
-
-
-def _typhoon_track_from_storm(storm: dict) -> TyphoonTrack | None:
-    if not isinstance(storm, dict):
-        return None
-    points = _typhoon_points_from_list(storm.get("track", storm.get("past", storm.get("history"))), forecast=False)
-    points += _typhoon_points_from_list(storm.get("forecast", storm.get("forecast_track")), forecast=True)
-    if not points:
-        return None
-    points.sort(key=lambda pt: (pt.forecast, pt.time or datetime.min.replace(tzinfo=UTC)))
-    name = str(storm.get("name") or storm.get("storm_name") or storm.get("id") or "STORM").strip() or "STORM"
-    identifier = str(storm.get("id") or storm.get("identifier") or name).strip()
-    basin = str(storm.get("basin") or storm.get("region") or "").strip()
-    return TyphoonTrack(name=name, identifier=identifier, basin=basin, points=tuple(points))
-
-
-def _typhoon_tracks_from_geojson(payload: dict) -> list[TyphoonTrack]:
-    """Best-effort GeoJSON FeatureCollection parser (e.g. GDACS TC tracks).
-
-    Groups point features by storm name, treats LineString geometries as track
-    polylines, and tags features whose properties mark them as forecast.
-    """
-    features = payload.get("features")
-    if not isinstance(features, list):
-        return []
-    grouped: dict[str, dict[str, object]] = {}
-    for feature in features:
-        if not isinstance(feature, dict):
-            continue
-        props = feature.get("properties") if isinstance(feature.get("properties"), dict) else {}
-        geometry = feature.get("geometry") if isinstance(feature.get("geometry"), dict) else {}
-        name = str(
-            props.get("eventname")
-            or props.get("name")
-            or props.get("stormname")
-            or props.get("title")
-            or "STORM"
-        ).strip() or "STORM"
-        bucket = grouped.setdefault(name, {"points": [], "id": props.get("eventid") or name})
-        forecast = bool(
-            props.get("forecast")
-            or str(props.get("class", "")).lower().startswith("forecast")
-            or str(props.get("tracktype", "")).lower() == "forecast"
-        )
-        wind = _typhoon_float(props.get("wind") or props.get("windspeed") or props.get("usa_wind"))
-        pressure = _typhoon_float(props.get("pressure") or props.get("mslp"))
-        category = props.get("category") or props.get("class") or props.get("alertlevel")
-        when = _typhoon_parse_time(props.get("date") or props.get("time") or props.get("datetime"))
-        gtype = str(geometry.get("type", "")).lower()
-        coords = geometry.get("coordinates")
-        coord_list: list[tuple[float, float]] = []
-        if gtype == "point" and isinstance(coords, list) and len(coords) >= 2:
-            coord_list = [(coords[0], coords[1])]
-        elif gtype == "linestring" and isinstance(coords, list):
-            coord_list = [(pt[0], pt[1]) for pt in coords if isinstance(pt, list) and len(pt) >= 2]
-        for lon_raw, lat_raw in coord_list:
-            lon = _typhoon_float(lon_raw)
-            lat = _typhoon_float(lat_raw)
-            if lon is None or lat is None:
-                continue
-            bucket["points"].append(  # type: ignore[union-attr]
-                TyphoonTrackPoint(
-                    time=when,
-                    lat=lat,
-                    lon=lon,
-                    wind_kt=wind,
-                    pressure_hpa=pressure,
-                    category=(str(category).strip() if category else None),
-                    forecast=forecast,
-                )
-            )
-    tracks: list[TyphoonTrack] = []
-    for name, bucket in grouped.items():
-        points = list(bucket["points"])  # type: ignore[arg-type]
-        if not points:
-            continue
-        points.sort(key=lambda pt: (pt.forecast, pt.time or datetime.min.replace(tzinfo=UTC)))
-        tracks.append(
-            TyphoonTrack(
-                name=name,
-                identifier=str(bucket.get("id") or name),
-                basin="",
-                points=tuple(points),
-            )
-        )
-    return tracks
-
-
-def parse_typhoon_tracks(payload: object) -> list[TyphoonTrack]:
-    """Parse either the native ``{"storms": [...]}`` schema or a GeoJSON feed."""
-    if isinstance(payload, list):
-        payload = {"storms": payload}
-    if not isinstance(payload, dict):
-        return []
-    if payload.get("type") == "FeatureCollection" or "features" in payload:
-        tracks = _typhoon_tracks_from_geojson(payload)
-        if tracks:
-            return tracks
-    storms = payload.get("storms", payload.get("cyclones", payload.get("data")))
-    if not isinstance(storms, list):
-        return []
-    tracks = []
-    for storm in storms:
-        track = _typhoon_track_from_storm(storm)
-        if track is not None:
-            tracks.append(track)
-    return tracks
-
-
-def _load_typhoon_payload(source: str | None, project_dir: Path = PROJECT_DIR) -> object | None:
-    """Resolve the typhoon-data source into a parsed JSON payload.
-
-    Accepts a local file, a folder (uses the default filename inside it), an
-    http(s) URL, or the "auto"/empty sentinel (local file first, then the public
-    feed). Every failure is swallowed and logged so the overlay is best-effort.
-    """
-    raw = (source or "").strip()
-    default_file = project_dir / TYPHOON_TRACKS_FILENAME
-
-    def _read_json_file(path: Path) -> object | None:
-        try:
-            with path.open("r", encoding="utf-8") as handle:
-                return json.load(handle)
-        except Exception as exc:  # noqa: BLE001 - best effort overlay
-            LOG.warning("Could not read typhoon track file %s: %s", path, exc)
-            return None
-
-    def _fetch_json_url(url: str) -> object | None:
-        try:
-            response = requests.get(url, timeout=TYPHOON_REMOTE_TIMEOUT_SECONDS)
-            response.raise_for_status()
-            return response.json()
-        except Exception as exc:  # noqa: BLE001 - network is optional
-            LOG.info("Typhoon track feed unavailable (%s): %s", url, exc)
-            return None
-
-    if raw and raw.lower() not in {"auto", "default"}:
-        if raw.lower().startswith(("http://", "https://")):
-            return _fetch_json_url(raw)
-        candidate = Path(raw).expanduser()
-        if candidate.is_dir():
-            candidate = candidate / TYPHOON_TRACKS_FILENAME
-        if candidate.is_file():
-            return _read_json_file(candidate)
-        LOG.warning("Typhoon data source %s not found; drawing no tracks.", raw)
-        return None
-
-    if default_file.is_file():
-        return _read_json_file(default_file)
-    return _fetch_json_url(TYPHOON_REMOTE_FEED_URL)
-
-
-def track_current_point_index(track: TyphoonTrack, scan_time: datetime, window_hours: float) -> int | None:
-    """Index of the observed fix closest to ``scan_time`` within ``window_hours``.
-
-    Untimed tracks fall back to the last observed (non-forecast) fix so a static
-    user-supplied track still draws a marker. Returns None when the storm has no
-    fix near the scan time (so stale storms are skipped).
-    """
-    if scan_time.tzinfo is None:
-        scan_time = scan_time.replace(tzinfo=UTC)
-    observed = [(idx, pt) for idx, pt in enumerate(track.points) if not pt.forecast]
-    timed = [(idx, pt) for idx, pt in observed if pt.time is not None]
-    if not timed:
-        if observed:
-            return observed[-1][0]
-        return len(track.points) - 1 if track.points else None
-    best_idx: int | None = None
-    best_delta = float("inf")
-    for idx, pt in timed:
-        delta = abs((pt.time - scan_time).total_seconds())
-        if delta < best_delta:
-            best_delta = delta
-            best_idx = idx
-    if best_idx is None or best_delta > window_hours * 3600.0:
-        return None
-    return best_idx
-
-
-def active_typhoon_tracks(
-    tracks: Iterable[TyphoonTrack],
-    scan_time: datetime,
-    window_hours: float = TYPHOON_MATCH_WINDOW_HOURS,
-) -> list[tuple[TyphoonTrack, int]]:
-    """Keep only storms with a fix near the scan time, paired with that index."""
-    active: list[tuple[TyphoonTrack, int]] = []
-    for track in tracks:
-        idx = track_current_point_index(track, scan_time, window_hours)
-        if idx is not None:
-            active.append((track, idx))
-    return active
-
-
-def load_typhoon_tracks_for_scan(
-    config: ProcessorConfig,
-    scan_time: datetime,
-    project_dir: Path = PROJECT_DIR,
-) -> list[tuple[TyphoonTrack, int]]:
-    """Load, parse and filter typhoon tracks for one scan (never raises)."""
-    try:
-        payload = _load_typhoon_payload(getattr(config, "typhoon_data_source", TYPHOON_DATA_SOURCE), project_dir)
-        if payload is None:
-            return []
-        tracks = parse_typhoon_tracks(payload)
-        return active_typhoon_tracks(tracks, scan_time)
-    except Exception as exc:  # noqa: BLE001 - overlay must never break a render
-        LOG.warning("Typhoon track overlay skipped (%s).", exc)
-        return []
-
-
-def _typhoon_marker_radius(label_size: int) -> float:
-    return max(4.0, float(label_size) * 0.55)
-
-
-def draw_typhoon_track(
-    draw,
-    area: AreaDefinition,
-    track: TyphoonTrack,
-    current_index: int,
-    font,
-    label_color: tuple[int, int, int],
-    label_size: int,
-) -> None:
-    """Draw one storm's past track, forecast track, current marker and label."""
-    projected: list[tuple[int, tuple[float, float]]] = []
-    for idx, point in enumerate(track.points):
-        pixel = lonlat_to_area_pixel(area, point.lon, point.lat)
-        if pixel is not None:
-            projected.append((idx, pixel))
-    if not projected:
-        return
-
-    halo = (0, 0, 0, 190)
-    past_line = (*label_color, 235)
-    forecast_line = (*label_color, 170)
-
-    def segments(kind: str) -> list[list[tuple[float, float]]]:
-        runs: list[list[tuple[float, float]]] = []
-        current: list[tuple[float, float]] = []
-        for idx, pixel in projected:
-            is_forecast = track.points[idx].forecast
-            include = (kind == "forecast") if is_forecast else (kind == "past")
-            # The current fix joins BOTH the past and forecast polylines so the
-            # track reads as one continuous line through the marker.
-            if idx == current_index:
-                include = True
-            if include:
-                current.append(pixel)
-            elif current:
-                runs.append(current)
-                current = []
-        if current:
-            runs.append(current)
-        return runs
-
-    line_width = max(1, int(round(label_size / 8.0)))
-    for run in segments("past"):
-        if len(run) >= 2:
-            draw.line(run, fill=past_line, width=line_width, joint="curve")
-    for run in segments("forecast"):
-        if len(run) < 2:
-            continue
-        # Manual dashed polyline for the forecast leg.
-        for start, end in zip(run[:-1], run[1:]):
-            _draw_dashed_segment(draw, start, end, forecast_line, line_width)
-
-    # Past observation dots.
-    dot_r = max(1.5, line_width * 1.3)
-    for idx, (px, py) in projected:
-        if idx == current_index:
-            continue
-        if track.points[idx].forecast:
-            draw.ellipse((px - dot_r, py - dot_r, px + dot_r, py + dot_r), outline=forecast_line, width=1)
-        else:
-            draw.ellipse((px - dot_r, py - dot_r, px + dot_r, py + dot_r), fill=past_line)
-
-    current_pixel = next((pixel for idx, pixel in projected if idx == current_index), None)
-    if current_pixel is None:
-        current_pixel = projected[-1][1]
-    cx, cy = current_pixel
-    current_point = track.points[current_index]
-    marker_color = typhoon_intensity_color(current_point.wind_kt, current_point.category)
-    radius = _typhoon_marker_radius(label_size)
-    # A filled disk with a bright ring reads as a cyclone marker at any size.
-    draw.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), fill=(*marker_color, 235), outline=halo, width=1)
-    ring = radius * 1.7
-    draw.ellipse((cx - ring, cy - ring, cx + ring, cy + ring), outline=(*marker_color, 205), width=max(1, line_width))
-
-    label_bits = [track.name.upper()]
-    if current_point.category:
-        label_bits.append(str(current_point.category))
-    elif current_point.wind_kt:
-        label_bits.append(f"{int(round(current_point.wind_kt))} kt")
-    label = "  ".join(label_bits)
-    offset = ring + max(4.0, label_size * 0.4)
-    draw_text_with_halo(
-        draw,
-        (cx, cy - offset),
-        label,
-        font,
-        (*label_color, 240),
-        halo=halo,
-        halo_width=max(1, int(round(label_size / 7.0))),
-    )
-
-
-def _draw_dashed_segment(draw, start, end, fill, width, dash: float = 9.0, gap: float = 6.0) -> None:
-    x0, y0 = start
-    x1, y1 = end
-    length = math.hypot(x1 - x0, y1 - y0)
-    if length <= 0:
-        return
-    ux, uy = (x1 - x0) / length, (y1 - y0) / length
-    position = 0.0
-    while position < length:
-        seg_end = min(position + dash, length)
-        draw.line(
-            [(x0 + ux * position, y0 + uy * position), (x0 + ux * seg_end, y0 + uy * seg_end)],
-            fill=fill,
-            width=width,
-        )
-        position += dash + gap
-
-
-def draw_typhoon_tracks(
-    image,
-    area: AreaDefinition,
-    config: ProcessorConfig,
-    scan_time: datetime,
-    project_dir: Path = PROJECT_DIR,
-    active: list[tuple[TyphoonTrack, int]] | None = None,
-) -> int:
-    """Draw all active storms onto ``image``; return how many were drawn.
-
-    Safe to call unconditionally: it loads its own data, does nothing when the
-    feature is disabled or no storm is near the scan time, and never raises.
-    """
-    from PIL import ImageDraw
-
-    if not getattr(config, "add_typhoon_tracks", False):
-        return 0
-    if active is None:
-        active = load_typhoon_tracks_for_scan(config, scan_time, project_dir)
-    if not active:
-        return 0
-    try:
-        label_color = parse_rgb_color(getattr(config, "typhoon_track_color", TYPHOON_TRACK_COLOR))
-    except ValueError:
-        label_color = parse_rgb_color(TYPHOON_TRACK_COLOR)
-    try:
-        label_size = validated_map_label_size(config.map_label_size)
-    except ValueError:
-        label_size = MAP_LABEL_SIZE
-    font = map_label_font(label_size)
-    draw = ImageDraw.Draw(image, "RGBA")
-    drawn = 0
-    for track, current_index in active:
-        try:
-            draw_typhoon_track(draw, area, track, current_index, font, label_color, label_size)
-            drawn += 1
-        except Exception as exc:  # noqa: BLE001 - one bad track must not abort the rest
-            LOG.warning("Could not draw typhoon track %s: %s", track.name, exc)
-    if drawn:
-        LOG.info("Drew %d typhoon track(s) on the map.", drawn)
-    return drawn
 
 
 def solar_declination_and_subsolar_lon(scan_time: datetime) -> tuple[float, float]:
@@ -5210,7 +4774,7 @@ def apply_direct_overlay_to_image_file(output_path: Path, area: AreaDefinition, 
                 original_mode = image.mode
                 working = image.convert("RGBA")
                 color = tuple(overlay["color"])
-                width = scaled_border_width(overlay["width"], area)
+                width = float(overlay["width"])
                 resolution = str(overlay["resolution"])
                 writer.add_coastlines(
                     working,
@@ -5273,7 +4837,7 @@ def direct_overlay_to_image(
 
     writer = direct_overlay_writer(str(overlay["coast_dir"]))
     color = tuple(overlay["color"])
-    width = scaled_border_width(overlay["width"], area)
+    width = float(overlay["width"])
     resolution = str(overlay["resolution"])
     target = image
     if opacity < 255 or valid_mask is not None:
@@ -5621,16 +5185,16 @@ def apply_flat_map_style_to_image(
             # borders, labels and the crosshair are drawn on top of the cleaned image
             # and are never removed by the speckle cleanup.
             #
-            # A Zoom Earth-style flat map gets the punchy stylised look; a plain
-            # standard flat map instead gets a gentle, faithful correction so it
-            # matches the native True Color Reproduction image (deep-blue ocean,
-            # neutral white clouds) rather than the old washed-out, yellow-tinted
-            # result. (The live/HD satellite layers that used to force the stylised
-            # look on their own were removed; zoom_earth_style is now the only
-            # switch.)
-            if config.zoom_earth_style:
-                working = apply_zoom_earth_true_color_enhancement(working, hd=False)
-                working = finish_zoom_earth_true_color_quality(working, hd=False)
+            # Cosmetic modes (Zoom Earth style, or the enhanced "live"/"hd" satellite
+            # layers) get the punchy stylised look. A plain standard flat map instead
+            # gets a gentle, faithful correction so it matches the native True Color
+            # Reproduction image (deep-blue ocean, neutral white clouds) rather than
+            # the old washed-out, yellow-tinted result.
+            hd = is_enhanced_satellite_layer(config)
+            cosmetic_true_color = config.zoom_earth_style or hd
+            if cosmetic_true_color:
+                working = apply_zoom_earth_true_color_enhancement(working, hd=hd)
+                working = finish_zoom_earth_true_color_quality(working, hd=hd)
                 # Chroma speckle cleanup runs LAST so it also catches any red/
                 # magenta specks re-emphasised by the final saturation + sharpen
                 # pass in finish_zoom_earth_true_color_quality.
@@ -5640,9 +5204,6 @@ def apply_flat_map_style_to_image(
                 cleanup_true_color_chroma_speckles(working, aggressive=True)
         if is_zoom_true_color:
             composite_flat_map_basemap(working, area, valid_mask)
-    # Native (round-disk) output is always the raw True Color Reproduction product
-    # with overlays drawn on top; the only per-layer HD tone path here belonged to
-    # the removed live/HD layers, so there is no native enhancement branch now.
     try:
         direct_overlay_to_image(
             working,
@@ -5665,11 +5226,6 @@ def apply_flat_map_style_to_image(
         except Exception:
             label_color = None
         draw_zoom_earth_labels(working, area, config.map_label_size, label_color=label_color)
-    if getattr(config, "add_typhoon_tracks", False):
-        try:
-            draw_typhoon_tracks(working, area, config, scan_time)
-        except Exception as exc:  # noqa: BLE001 - overlay must not break a render
-            LOG.warning("Typhoon track overlay failed (%s). Continuing without it.", exc)
     if config.add_crosshair:
         draw_crosshair(
             working,
@@ -7561,11 +7117,6 @@ def validate_configuration(config: ProcessorConfig | None = None) -> None:
             parse_rgb_color(getattr(config, "night_boundary_color", NIGHT_BOUNDARY_COLOR))
         except ValueError as exc:
             raise ValueError("Night boundary color must be a name, #RRGGBB, or R,G,B values.") from exc
-    if getattr(config, "add_typhoon_tracks", False):
-        try:
-            parse_rgb_color(getattr(config, "typhoon_track_color", TYPHOON_TRACK_COLOR))
-        except ValueError as exc:
-            raise ValueError("Typhoon track color must be a name, #RRGGBB, or R,G,B values.") from exc
     theme = getattr(config, "overlay_theme", OVERLAY_THEME)
     if theme not in OVERLAY_THEME_ORDER:
         raise ValueError(f"Overlay theme must be one of: {', '.join(OVERLAY_THEME_ORDER)}.")
@@ -8537,49 +8088,33 @@ class SetupStatus:
 
 
 # ---------------------------------------------------------------------------
-# "3 True Color styles" batch: render the True Color Reproduction product in each
-# of the three map styles (native round disk, standard flat map, Zoom Earth-style
-# flat map) from a single click / command / menu choice. The live and HD satellite
-# layers were removed, so only the standard layer is used; each of the three cells
-# gets a distinct filename suffix so the outputs never overwrite one another.
+# "3 True Color styles" batch: render the True Color Reproduction product in the
+# three map styles (native round disk, standard flat map, Zoom Earth-style flat
+# map) from a single click / command / menu choice. Each style gets a distinct
+# filename suffix so the three outputs never overwrite one another.
 # ---------------------------------------------------------------------------
 TRUE_COLOR_REPRODUCTION_PRODUCT = "True Color Reproduction Image"
-# The three map projections/looks. Suffixes stay stable for downstream tooling.
-TRUE_COLOR_MAP_STYLES: tuple[tuple[str, str, dict[str, object]], ...] = (
-    ("Native", "native", {"map_view": "native", "zoom_earth_style": False}),
-    ("Standard flat map", "flat_standard", {"map_view": "flat", "zoom_earth_style": False}),
-    ("Zoom Earth-style flat map", "flat_zoomearth", {"map_view": "flat", "zoom_earth_style": True}),
-)
-# Only the standard satellite layer remains (live/HD were removed). Kept as a
-# single-item tuple so any downstream tooling that iterated layers still works.
-TRUE_COLOR_SATELLITE_LAYERS: tuple[tuple[str, str, dict[str, object]], ...] = (
-    ("Standard", "standard", {"satellite_layer_mode": "standard"}),
-)
-# 3-cell set: the standard layer in each of the three map styles. Labels/suffixes
-# are just the map style (the single layer needs no prefix).
-TRUE_COLOR_STYLE_SET: tuple[tuple[str, str, dict[str, object]], ...] = tuple(
-    (
-        style_label,
-        style_suffix,
-        {"satellite_layer_mode": "standard", **style_overrides},
-    )
-    for style_label, style_suffix, style_overrides in TRUE_COLOR_MAP_STYLES
+TRUE_COLOR_STYLE_SET: tuple[tuple[str, str, dict[str, object]], ...] = (
+    ("Native (round disk)", "native", {"map_view": "native", "zoom_earth_style": False}),
+    ("Flat map (standard)", "flat_standard", {"map_view": "flat", "zoom_earth_style": False}),
+    ("Flat map (Zoom Earth style)", "flat_zoomearth", {"map_view": "flat", "zoom_earth_style": True}),
 )
 
 
 def true_color_style_base_config(config: ProcessorConfig | None = None) -> ProcessorConfig:
     """Shared base config for the 3-style true-color set.
 
-    Forces the product to True Color Reproduction and a single image. Each cell
-    then applies its own map_view / zoom_earth_style. Only the standard satellite
-    layer is used (live/HD were removed).
+    Forces the product to True Color Reproduction, a single image, and the
+    standard satellite layer so each style's own map_view / zoom_earth_style
+    overrides are honored (the live/hd layers would otherwise force their own
+    flat + zoom look).
     """
     base = config or default_config()
     return replace(
         base,
         composite_choice=TRUE_COLOR_REPRODUCTION_PRODUCT,
+        satellite_layer_mode="standard",
         mode="Single Image",
-        layer_style_presets=False,
     )
 
 
@@ -8588,13 +8123,12 @@ def run_true_color_style_set(
     progress: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
 ) -> list[Path]:
-    """Render True Color Reproduction across all three map-style cells.
+    """Render True Color Reproduction in all three map styles; return every path.
 
-    Cells: the standard satellite layer rendered in the three map styles (native
-    round disk, standard flat map, Zoom Earth-style flat map). Each render reuses
-    the full low-RAM pipeline via ``run``, and a distinct ``<style>`` filename
-    suffix keeps every output separate. Cancellation is checked between cells and
-    is also honored inside each render.
+    Styles: native (round disk), standard flat map, and Zoom Earth-style flat
+    map. Each render reuses the full low-RAM pipeline via ``run``, and a distinct
+    filename suffix per style keeps the three outputs separate. Cancellation is
+    checked between styles and is also honored inside each render.
     """
     base = true_color_style_base_config(config)
     total = len(TRUE_COLOR_STYLE_SET)
@@ -9418,7 +8952,6 @@ class RegionPickerDialog:
         self.app.flat_max_lon_var.set(str(max_lon))
         self.app.map_view_var.set("flat")
         self.app.area_preset_var.set(AREA_PRESET_CUSTOM)
-        self.app._refit_resolution_to_region()
         self.app._append_log(
             f"Region picker set flat map bounds: lat {min_lat:g}..{max_lat:g}, lon {min_lon:g}..{max_lon:g}."
         )
@@ -9457,7 +8990,7 @@ class HimawariProcessorApp:
         self.url_var = tk.StringVar(value=initial_config.user_url)
         self.mode_var = tk.StringVar(value=initial_config.mode)
         self.composite_var = tk.StringVar(value=initial_config.composite_choice)
-        self.satellite_layer_var = tk.StringVar(value="standard")
+        self.satellite_layer_var = tk.StringVar(value=initial_config.satellite_layer_mode)
         self.hours_var = tk.StringVar(value=str(initial_config.hours_back))
         self.interval_var = tk.StringVar(value=str(initial_config.interval_minutes))
         self.fps_var = tk.StringVar(value=str(initial_config.fps))
@@ -9480,9 +9013,6 @@ class HimawariProcessorApp:
         self.flat_min_lon_var = tk.StringVar(value=str(initial_config.flat_min_lon))
         self.flat_max_lon_var = tk.StringVar(value=str(initial_config.flat_max_lon))
         self.flat_resolution_var = tk.StringVar(value=str(initial_config.flat_resolution_deg))
-        self.output_quality_var = tk.StringVar(
-            value=output_quality_for_resolution(initial_config.flat_resolution_deg)
-        )
         self.timelapse_format_var = tk.StringVar(value=initial_config.timelapse_format)
         self.auto_download_var = tk.BooleanVar(value=initial_config.auto_download)
         self.gpu_acceleration_var = tk.BooleanVar(value=initial_config.gpu_acceleration)
@@ -9504,9 +9034,6 @@ class HimawariProcessorApp:
         self.overlay_theme_var = tk.StringVar(value=initial_config.overlay_theme)
         self.map_label_color_var = tk.StringVar(value=initial_config.map_label_color)
         self.night_boundary_color_var = tk.StringVar(value=initial_config.night_boundary_color)
-        self.typhoon_tracks_var = tk.BooleanVar(value=initial_config.add_typhoon_tracks)
-        self.typhoon_color_var = tk.StringVar(value=initial_config.typhoon_track_color)
-        self.typhoon_source_var = tk.StringVar(value=initial_config.typhoon_data_source)
         self.status_var = tk.StringVar(value="Ready")
         self.progress_var = tk.DoubleVar(value=0)
         self.setup_status_var = tk.StringVar(value="")
@@ -9683,10 +9210,15 @@ class HimawariProcessorApp:
             style="Status.TLabel",
         )
         self.local_drop_label.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(8, 0))
-        # The live/HD satellite layers were removed; only the standard layer remains,
-        # so there is no Satellite Layer selector any more. self.satellite_layer_var
-        # is kept (pinned to "standard") purely so older code paths and saved-config
-        # round-tripping keep working.
+        ttk.Label(source_frame, text="Satellite Layer").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        self.satellite_layer_box = ttk.Combobox(
+            source_frame,
+            textvariable=self.satellite_layer_var,
+            values=SATELLITE_LAYER_MODES,
+            state="readonly",
+        )
+        self.satellite_layer_box.grid(row=4, column=0, sticky="ew", pady=(2, 0))
+        self.satellite_layer_box.bind("<<ComboboxSelected>>", lambda _event: self._apply_satellite_layer_defaults())
         self._setup_optional_local_drop_target()
 
         product_frame = ttk.LabelFrame(settings, text="Product", style="Section.TLabelframe")
@@ -9902,28 +9434,6 @@ class HimawariProcessorApp:
             text="Write a metadata sidecar (.json + world file) next to each image",
             variable=self.write_sidecar_var,
         ).grid(row=15, column=0, columnspan=2, sticky="w", pady=(2, 2))
-        ttk.Separator(options_frame, orient="horizontal").grid(
-            row=16, column=0, columnspan=2, sticky="ew", pady=(8, 6)
-        )
-        ttk.Checkbutton(
-            options_frame,
-            text="Typhoon tracks (draw storm track + forecast when data is available)",
-            variable=self.typhoon_tracks_var,
-        ).grid(row=17, column=0, columnspan=2, sticky="w", pady=(2, 2))
-        ttk.Label(options_frame, text="Typhoon Color").grid(row=18, column=0, sticky="w", pady=(2, 4))
-        typhoon_color_row = ttk.Frame(options_frame)
-        typhoon_color_row.grid(row=19, column=0, sticky="ew", pady=(0, 4))
-        typhoon_color_row.columnconfigure(0, weight=1)
-        ttk.Entry(typhoon_color_row, textvariable=self.typhoon_color_var, width=14).grid(row=0, column=0, sticky="ew")
-        ttk.Button(
-            typhoon_color_row,
-            text="Pick",
-            command=lambda: self._choose_color(self.typhoon_color_var, "Typhoon track color", TYPHOON_TRACK_COLOR),
-        ).grid(row=0, column=1, padx=(8, 0))
-        ttk.Label(options_frame, text="Typhoon Data").grid(row=18, column=1, sticky="w", padx=(0, 8), pady=(2, 4))
-        ttk.Entry(options_frame, textvariable=self.typhoon_source_var, width=22).grid(
-            row=19, column=1, sticky="ew", pady=(0, 4)
-        )
 
         simple_frame = ttk.LabelFrame(settings, text="Simple View", style="Section.TLabelframe")
         simple_frame.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(10, 0))
@@ -10044,24 +9554,10 @@ class HimawariProcessorApp:
             state="readonly",
         )
         self.map_view_box.grid(row=3, column=0, sticky="ew", padx=(0, 8), pady=(2, 8))
-        ttk.Label(paths_frame, text="Output Quality (flat maps)").grid(row=2, column=1, sticky="w")
-        quality_row = ttk.Frame(paths_frame)
-        quality_row.grid(row=3, column=1, sticky="ew", pady=(2, 8))
-        quality_row.columnconfigure(0, weight=1)
-        self.output_quality_box = ttk.Combobox(
-            quality_row,
-            textvariable=self.output_quality_var,
-            values=output_quality_names(),
-            state="readonly",
-            width=16,
+        ttk.Label(paths_frame, text="Flat Resolution Deg").grid(row=2, column=1, sticky="w")
+        ttk.Entry(paths_frame, textvariable=self.flat_resolution_var).grid(
+            row=3, column=1, sticky="ew", pady=(2, 8)
         )
-        self.output_quality_box.grid(row=0, column=0, sticky="ew")
-        self.output_quality_box.bind("<<ComboboxSelected>>", lambda _event: self._apply_output_quality())
-        ttk.Label(quality_row, text="deg/px").grid(row=0, column=1, sticky="w", padx=(8, 2))
-        self.flat_resolution_entry = ttk.Entry(quality_row, textvariable=self.flat_resolution_var, width=8)
-        self.flat_resolution_entry.grid(row=0, column=2, sticky="w")
-        # A manual resolution edit flips the quality dropdown to "Custom".
-        self.flat_resolution_var.trace_add("write", lambda *_a: self._on_flat_resolution_edited())
 
         ttk.Label(paths_frame, text="Flat Min/Max Lat").grid(row=4, column=0, sticky="w")
         flat_lat_row = ttk.Frame(paths_frame)
@@ -10703,7 +10199,7 @@ class HimawariProcessorApp:
         self.url_var.set(config.user_url)
         self.mode_var.set(config.mode)
         self.composite_var.set(config.composite_choice)
-        self.satellite_layer_var.set("standard")
+        self.satellite_layer_var.set(config.satellite_layer_mode)
         self.hours_var.set(str(config.hours_back))
         self.interval_var.set(str(config.interval_minutes))
         self.fps_var.set(str(config.fps))
@@ -10722,8 +10218,6 @@ class HimawariProcessorApp:
         self.flat_min_lon_var.set(str(config.flat_min_lon))
         self.flat_max_lon_var.set(str(config.flat_max_lon))
         self.flat_resolution_var.set(str(config.flat_resolution_deg))
-        # Reflect the loaded resolution in the friendly quality dropdown.
-        self.output_quality_var.set(output_quality_for_resolution(config.flat_resolution_deg))
         self.timelapse_format_var.set(config.timelapse_format)
         self.auto_download_var.set(config.auto_download)
         self.gpu_acceleration_var.set(config.gpu_acceleration)
@@ -10745,78 +10239,33 @@ class HimawariProcessorApp:
         self.overlay_theme_var.set(config.overlay_theme)
         self.map_label_color_var.set(config.map_label_color)
         self.night_boundary_color_var.set(config.night_boundary_color)
-        self.typhoon_tracks_var.set(config.add_typhoon_tracks)
-        self.typhoon_color_var.set(config.typhoon_track_color)
-        self.typhoon_source_var.set(config.typhoon_data_source)
         self._refresh_mode_state()
         self._update_setup_status()
 
-    def _apply_output_quality(self) -> None:
-        """Fill the flat-map resolution from the chosen Output Quality level.
-
-        Higher quality -> finer degrees-per-pixel -> higher resolution. Picking
-        "Custom" leaves the manual resolution untouched. If the chosen quality
-        would exceed the safe flat-map pixel budget for the current region, it is
-        coarsened to the finest resolution that still fits (and logged), so a run
-        started right afterwards is valid.
-        """
-        name = self.output_quality_var.get().strip()
-        deg = output_quality_resolution_deg(name)
-        if deg is None:
-            self._append_log("Output quality: Custom (manual resolution kept).")
-            return
-        adjusted, note = self._quality_resolution_within_budget(deg)
-        self.flat_resolution_var.set(_format_resolution_deg(adjusted))
-        if note:
-            self.output_quality_var.set(output_quality_for_resolution(adjusted))
-            self._append_log(f"Output quality '{name}' -> {note}")
-        else:
-            self._append_log(
-                f"Output quality '{name}' -> flat-map resolution {adjusted:g} deg/px "
-                "(native output is always full sensor resolution)."
-            )
+    def _apply_satellite_layer_defaults(self) -> None:
+        mode = normalized_satellite_layer_mode(self.satellite_layer_var.get())
+        if self.satellite_layer_var.get() != mode:
+            self.satellite_layer_var.set(mode)
+        if mode in {"live", "hd"}:
+            self.composite_var.set("True Color Reproduction Image")
+            self.map_view_var.set("flat")
+            self.zoom_earth_style_var.set(True)
+            self.night_fallback_var.set(True)
+            self.night_fallback_mode_var.set("hybrid")
+            self.border_lines_var.set(True)
+            self.map_labels_var.set(True)
+            self.crosshair_var.set(False)
+            self.border_color_var.set(SATELLITE_LAYER_BORDER_COLOR)
+            self.border_width_var.set(str(satellite_layer_border_width(self.border_width_var.get())))
+            # Mirror the runtime clamping in layer_defaults_config so the GUI
+            # shows the same label size the run will actually use. Previously
+            # the runtime clamped map_label_size via satellite_layer_map_label_size
+            # but the GUI left the raw value, so the displayed size and the saved
+            # config diverged from what the run produced.
+            self.map_label_size_var.set(str(satellite_layer_map_label_size(self.map_label_size_var.get())))
+            self._append_log(f"Satellite layer set to {mode}; flat-map true-color defaults applied.")
         self._update_setup_status()
         self._write_current_settings()
-
-    def _quality_resolution_within_budget(self, resolution_deg: float) -> tuple[float, str | None]:
-        """Coarsen a requested resolution until the current region fits the budget."""
-        try:
-            min_lat = float(self.flat_min_lat_var.get())
-            max_lat = float(self.flat_max_lat_var.get())
-            min_lon = float(self.flat_min_lon_var.get())
-            max_lon = float(self.flat_max_lon_var.get())
-        except Exception:
-            return resolution_deg, None
-        if min_lat >= max_lat or min_lon >= max_lon:
-            return resolution_deg, None
-        deg, adjusted = flat_resolution_for_budget(min_lat, max_lat, min_lon, max_lon, resolution_deg)
-        if adjusted:
-            return deg, (
-                f"coarsened to {deg:g} deg/px so the region stays under "
-                f"{MAX_FLAT_MAP_PIXELS:,} px."
-            )
-        return deg, None
-
-    def _on_flat_resolution_edited(self) -> None:
-        """Manual resolution edits switch the quality dropdown to Custom."""
-        try:
-            deg = float(self.flat_resolution_var.get())
-        except Exception:
-            return
-        self.output_quality_var.set(output_quality_for_resolution(deg))
-
-    def _refit_resolution_to_region(self) -> None:
-        """After a region change, coarsen the flat resolution if it now exceeds
-        the safe pixel budget, so the newly-chosen region is always runnable."""
-        try:
-            deg = float(self.flat_resolution_var.get())
-        except Exception:
-            return
-        adjusted, note = self._quality_resolution_within_budget(deg)
-        if note:
-            self.flat_resolution_var.set(_format_resolution_deg(adjusted))
-            self.output_quality_var.set(output_quality_for_resolution(adjusted))
-            self._append_log(f"Resolution {note}")
 
     def _apply_area_preset(self) -> None:
         name = self.area_preset_var.get().strip()
@@ -10840,7 +10289,6 @@ class HimawariProcessorApp:
             self.flat_max_lat_var.set(str(max_lat))
             self.flat_min_lon_var.set(str(min_lon))
             self.flat_max_lon_var.set(str(max_lon))
-            self._refit_resolution_to_region()
             self._append_log(
                 f"Area preset '{name}' applied: flat map lat {min_lat}..{max_lat}, lon {min_lon}..{max_lon}."
             )
@@ -10909,9 +10357,9 @@ class HimawariProcessorApp:
             "preview_button": "Quick Look: render a fast, coarse flat-map preview so you can check framing and colour before a full run. It does not change your settings.",
             "pick_region_button": "Pick Region: open a clickable mini-map and drag a box to set the flat-map crop instead of typing latitude and longitude.",
             "test_host_button": "Test Data Host: check whether the satellite data server is reachable (DNS and a quick HTTP request). Use this to tell a failed run apart from a network problem.",
-            "true_color_set_button": "3 TC Styles: render the True Color Reproduction product three times in one go - a native round disk, a standard flat map, and a Zoom Earth-style flat map. Each image is saved with its style in the filename.",
+            "true_color_set_button": "3 TC Styles: render the True Color Reproduction product three times in one go - native (round disk), standard flat map, and Zoom Earth-style flat map. Each image is saved with its style in the filename.",
             "area_preset_box": "Output Region: pick a region to frame the image. Regional presets and 'Full Disk (flat map)' switch to the flat map and fill the bounds; 'Full Disk (native)' uses the round-Earth view.",
-            "output_quality_box": "Output Quality: higher quality = higher resolution flat maps (finer detail, larger file, slower). It fills the deg/px value; native output is always full sensor resolution.",
+            "satellite_layer_box": "Satellite Layer: 'standard' is normal; 'live' grabs the latest scan; 'hd' applies stronger enhancement. live/hd also turn on flat-map true-color styling.",
             "map_view_box": "Map View: 'native' is the round full-disk Earth; 'flat' is a rectangular Web Mercator map you can crop with the bounds.",
         }
 
@@ -10944,7 +10392,7 @@ class HimawariProcessorApp:
             ("Clipboard", ["copy_paths_button", "copy_error_button", "copy_log_button", "copy_settings_button"]),
             ("Maintenance", ["update_app_button", "check_env_button", "quick_fix_button", "auto_fix_button", "help_button"]),
             ("Source", ["latest_url_button", "scan_browser_button", "local_files_button"]),
-            ("Choices", ["output_quality_box", "map_view_box", "area_preset_box"]),
+            ("Choices", ["satellite_layer_box", "map_view_box", "area_preset_box"]),
         ]
         helps = self._button_help_texts()
         for title, keys in sections:
@@ -11125,7 +10573,7 @@ class HimawariProcessorApp:
             getattr(self, "latest_url_button", None),
             getattr(self, "scan_browser_button", None),
             getattr(self, "local_files_button", None),
-            getattr(self, "output_quality_box", None),
+            getattr(self, "satellite_layer_box", None),
             getattr(self, "safe_perf_button", None),
             getattr(self, "best_perf_button", None),
             getattr(self, "gpu_check", None),
@@ -11545,8 +10993,7 @@ class HimawariProcessorApp:
             user_url=self.url_var.get().strip(),
             mode=self.mode_var.get(),
             composite_choice=self.composite_var.get(),
-            # Live/HD layers were removed; the standard layer is the only option.
-            satellite_layer_mode="standard",
+            satellite_layer_mode=self.satellite_layer_var.get(),
             hours_back=int(self.hours_var.get()),
             interval_minutes=int(self.interval_var.get()),
             fps=int(self.fps_var.get()),
@@ -11577,7 +11024,6 @@ class HimawariProcessorApp:
             flat_min_lon=self._read_float_var(self.flat_min_lon_var, "Flat map min longitude"),
             flat_max_lon=self._read_float_var(self.flat_max_lon_var, "Flat map max longitude"),
             flat_resolution_deg=self._read_float_var(self.flat_resolution_var, "Flat map resolution"),
-            output_quality=self.output_quality_var.get(),
             ram_limit_gb=self._read_float_var(self.ram_limit_var, "RAM limit"),
             dask_chunk_size=self.chunk_var.get(),
             dask_num_workers=int(self.dask_workers_var.get()),
@@ -11587,9 +11033,6 @@ class HimawariProcessorApp:
             overlay_theme=self.overlay_theme_var.get(),
             map_label_color=self.map_label_color_var.get(),
             night_boundary_color=self.night_boundary_color_var.get(),
-            add_typhoon_tracks=self.typhoon_tracks_var.get(),
-            typhoon_track_color=self.typhoon_color_var.get(),
-            typhoon_data_source=self.typhoon_source_var.get().strip() or TYPHOON_DATA_SOURCE,
         )
 
     def _start(self) -> None:
@@ -11671,14 +11114,12 @@ class HimawariProcessorApp:
             self.messages.put(("error", str(exc)))
 
     def _start_true_color_set(self) -> None:
-        """Render True Color Reproduction across all three map-style cells
-        (native / flat / Zoom Earth flat, standard layer) from the current
-        settings, in one batch."""
-        count = len(TRUE_COLOR_STYLE_SET)
-        title = f"{count} True Color styles"
+        """Render the True Color Reproduction product in all three map styles
+        (native round disk, standard flat map, Zoom Earth-style flat map) from
+        the current settings, in one batch."""
         if self.is_running:
             messagebox.showinfo(
-                title,
+                "3 True Color styles",
                 "A run is already in progress. Wait for it to finish first.",
             )
             return
@@ -11689,25 +11130,24 @@ class HimawariProcessorApp:
             if not setup_status.ok:
                 raise ValueError("\n".join(setup_status.errors))
         except Exception as exc:
-            self._append_log(f"Cannot start {title}: {exc}")
-            messagebox.showerror(title, str(exc))
+            self._append_log(f"Cannot start 3 True Color styles: {exc}")
+            messagebox.showerror("3 True Color styles", str(exc))
             return
 
         style_names = "\n".join(f"  - {label}" for label, _suffix, _overrides in TRUE_COLOR_STYLE_SET)
         if not messagebox.askokcancel(
-            title,
-            f"This renders the True Color Reproduction product {count} times - as a "
-            "native round disk, a standard flat map, and a Zoom Earth-style flat "
-            "map:\n\n"
+            "3 True Color styles",
+            "This renders the True Color Reproduction product three times, once "
+            "per map style:\n\n"
             f"{style_names}\n\n"
             "Each image is saved with its style in the filename. Start now?",
         ):
-            self._append_log(f"{title} canceled before processing.")
+            self._append_log("3 True Color styles canceled before processing.")
             return
 
         self.progress_var.set(0)
         self.status_var.set("Starting")
-        self.phase_var.set(title)
+        self.phase_var.set("3 True Color styles")
         self.progress_eta_estimator.reset()
         self.cancel_event.clear()
         self._set_running(True)
@@ -11716,7 +11156,7 @@ class HimawariProcessorApp:
         self.run_started_at_utc = utc_timestamp()
         self._write_current_settings()
         self._append_log(
-            f"Starting {title} (native / flat / Zoom Earth flat)."
+            "Starting 3 True Color styles (native, standard flat, Zoom Earth-style flat)."
         )
 
         self.worker = threading.Thread(
@@ -11737,7 +11177,7 @@ class HimawariProcessorApp:
             LOG.info("%s", exc)
             self.messages.put(("canceled", str(exc)))
         except Exception as exc:
-            LOG.exception("True Color styles batch failed")
+            LOG.exception("3 True Color styles failed")
             self.messages.put(("error", str(exc)))
 
     def _poll_messages(self) -> None:

@@ -190,6 +190,8 @@ def _load_simple_settings() -> ProcessorConfig:
         "dask_chunk_size",
         "ram_limit_gb",
         "max_safe_png_pixels",
+        "max_flat_map_pixels",
+        "flat_map_interpolation",
         "gpu_acceleration",
         "flat_min_lat",
         "flat_max_lat",
@@ -241,7 +243,14 @@ class HimawariSimpleApp(h.HimawariProcessorApp):
         # the right radio button (previously _initial_zoom was never set, so the
         # chooser always defaulted to "native" even when "zoom" had been saved).
         config = _load_simple_settings()
+        # Expose the flat-map budget controls we add to the Advanced tab. These
+        # are new vars (the parent only binds max_safe_png_pixels), so initialise
+        # them here from the loaded config and create the Tk vars lazily in
+        # _build_advanced_tab if they were constructed before that method runs.
+        self._flat_pixels_default = str(int(getattr(config, "max_flat_map_pixels", 0) or 0))
+        self._flat_interp_default = str(getattr(config, "flat_map_interpolation", "bilinear") or "bilinear")
         self._initial_zoom = bool(getattr(config, "zoom_earth_style", False))
+
         # Track whether the saved map view was the native round full-disk image
         # so _build_setup_tab can preselect the right Map style radio. The
         # simple GUI used to force map_view="flat" and only looked at
@@ -281,21 +290,45 @@ class HimawariSimpleApp(h.HimawariProcessorApp):
             border_line_width = float(self.border_width_var.get())
         except Exception:
             border_line_width = 1.0
+        # Read the flat-map budget + interpolation before the resolution step
+        # (they feed into the RAM-tiered pixel budget). Defaults keep the old
+        # behaviour (auto RAM tier + bilinear) if the fields are unavailable.
+        try:
+            max_flat_pixels = int(self.max_flat_pixels_var.get())
+        except Exception:
+            max_flat_pixels = 0
+        try:
+            flat_interp = self.flat_interpolation_var.get()
+        except Exception:
+            flat_interp = "bilinear"
         # Friendly quality dropdown -> flat-map resolution (higher = higher res).
         quality = self.output_quality_var.get()
+
         flat_resolution_deg = h.output_quality_resolution_deg(quality)
         if flat_resolution_deg is None:
             flat_resolution_deg = FLAT_RESOLUTION_DEG
             quality = h.output_quality_for_resolution(flat_resolution_deg)
         else:
-            # Keep the chosen quality runnable for the current region.
+            # Keep the chosen quality runnable for the current region, using the
+            # RAM-tiered flat-map pixel budget (explicit cap or auto tier).
             try:
+                try:
+                    ram_limit = float(self.ram_limit_var.get())
+                except Exception:
+                    ram_limit = h.RAM_LIMIT_GB
+                provisional = ProcessorConfig(
+                    ram_limit_gb=ram_limit,
+                    max_flat_map_pixels=max_flat_pixels,
+                )
+                effective_budget = h.flat_map_pixel_budget(provisional)
                 flat_resolution_deg, _adj = h.flat_resolution_for_budget(
-                    flat_min_lat, flat_max_lat, flat_min_lon, flat_max_lon, flat_resolution_deg
+                    flat_min_lat, flat_max_lat, flat_min_lon, flat_max_lon,
+                    flat_resolution_deg, max_pixels=effective_budget,
                 )
                 quality = h.output_quality_for_resolution(flat_resolution_deg)
             except Exception:
                 pass
+
         try:
             download_workers = int(self.download_workers_var.get())
         except Exception:
@@ -315,6 +348,7 @@ class HimawariSimpleApp(h.HimawariProcessorApp):
 
         # Map style chooser:
         # - "disk"      -> native round full-disk (map_view="native", zoom_earth_style=False)
+
         # - "flat"      -> standard flat map (map_view="flat", zoom_earth_style=False)
         # - "zoom"      -> Zoom Earth-style flat map (map_view="flat", zoom_earth_style=True)
         # zoom_earth_style=True is rejected by the processor when map_view="native",
@@ -363,6 +397,8 @@ class HimawariSimpleApp(h.HimawariProcessorApp):
             dask_chunk_size=self.chunk_var.get(),
             dask_num_workers=dask_workers,
             max_safe_png_pixels=max_png,
+            max_flat_map_pixels=max_flat_pixels,
+            flat_map_interpolation=flat_interp,
             segment_aware_downloads=True,  # default, hidden
             write_metadata_sidecar=False,  # locked off
             overlay_theme="Custom (keep my colors)",
@@ -632,10 +668,22 @@ class HimawariSimpleApp(h.HimawariProcessorApp):
 
     # ---- Advanced tab: performance only -------------------------------------
     def _build_advanced_tab(self, parent: ttk.Frame) -> None:
+        # The flat-map budget + interpolation vars are new to the Simple GUI
+        # (the parent only binds max_safe_png_pixels). Create them here so the
+        # widgets and _read_config can share them. defaults come from the loaded
+        # settings (set in _load_initial_settings).
+        if not hasattr(self, "max_flat_pixels_var"):
+            self.max_flat_pixels_var = tk.StringVar(value=str(getattr(self, "_flat_pixels_default", "0")))
+        if not hasattr(self, "flat_interpolation_var"):
+            self.flat_interpolation_var = tk.StringVar(
+                value=str(getattr(self, "_flat_interp_default", "bilinear"))
+            )
+
         perf = ttk.LabelFrame(parent, text="Performance")
         perf.pack(fill="x", padx=8, pady=8)
 
         ttk.Label(perf, text="Download Workers").grid(row=0, column=0, sticky="w", padx=4, pady=4)
+
         ttk.Spinbox(perf, from_=1, to=4, textvariable=self.download_workers_var, width=8).grid(
             row=1, column=0, padx=4, pady=4
         )
@@ -660,6 +708,27 @@ class HimawariSimpleApp(h.HimawariProcessorApp):
             textvariable=self.max_safe_png_pixels_var,
             width=12,
         ).grid(row=3, column=1, padx=4, pady=4)
+        ttk.Label(perf, text="Max Flat Pixels (0 = auto RAM tier)").grid(
+            row=2, column=2, sticky="w", padx=4, pady=4
+        )
+        ttk.Spinbox(
+            perf,
+            from_=0,
+            to=400_000_000,
+            increment=5_000_000,
+            textvariable=self.max_flat_pixels_var,
+            width=12,
+        ).grid(row=3, column=2, padx=4, pady=4)
+        ttk.Label(perf, text="Flat-map interpolation").grid(
+            row=2, column=3, sticky="w", padx=4, pady=4
+        )
+        ttk.Combobox(
+            perf,
+            textvariable=self.flat_interpolation_var,
+            values=("bilinear", "nearest"),
+            state="readonly",
+            width=10,
+        ).grid(row=3, column=3, padx=4, pady=4)
 
         self.safe_perf_button = ttk.Button(
             perf, text="Safe Mode", command=lambda: self._apply_performance_recommendation("safe")

@@ -105,6 +105,26 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--flat-max-lon", type=float, default=None)
     parser.add_argument("--flat-resolution-deg", type=float, default=None)
     parser.add_argument(
+        "--flat-interpolation",
+        dest="flat_map_interpolation",
+        choices=["bilinear", "nearest"],
+        default=None,
+        help=(
+            "Flat-map resampling: 'bilinear' (smoother, default) or 'nearest' "
+            "(crisper, faster). Only affects flat maps."
+        ),
+    )
+    parser.add_argument(
+        "--max-flat-pixels",
+        dest="max_flat_map_pixels",
+        type=int,
+        default=None,
+        help=(
+            "Maximum flat-map pixel budget. 0 = auto (tiered by the RAM limit: "
+            "30M <4GiB, 80M <8GiB, 200M <16GiB, 400M >=16GiB)."
+        ),
+    )
+    parser.add_argument(
         "--quality",
         dest="output_quality",
         choices=[name for name, _deg in processor.OUTPUT_QUALITY_LEVELS],
@@ -115,6 +135,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Native output is always full sensor resolution."
         ),
     )
+
 
     parser.add_argument("--auto-download", type=parse_bool, default=None)
     parser.add_argument("--gpu-acceleration", type=parse_bool, default=None)
@@ -196,21 +217,27 @@ def config_from_args(args: argparse.Namespace) -> processor.ProcessorConfig:
             # if the full flat map would exceed the safe pixel budget (the GUI does
             # the same). Only applies to flat maps and only to the friendly levels.
             if processor.normalized_map_view(values.get("map_view", processor.MAP_VIEW)) == "flat":
+                # Build a provisional config so the effective (RAM-tiered or
+                # explicit) pixel budget is honoured, not just the legacy floor.
+                provisional = processor.ProcessorConfig(**values)
+                budget = processor.flat_map_pixel_budget(provisional)
                 fitted, adjusted = processor.flat_resolution_for_budget(
                     values.get("flat_min_lat", processor.FLAT_MIN_LAT),
                     values.get("flat_max_lat", processor.FLAT_MAX_LAT),
                     values.get("flat_min_lon", processor.FLAT_MIN_LON),
                     values.get("flat_max_lon", processor.FLAT_MAX_LON),
                     deg,
+                    max_pixels=budget,
                 )
                 if adjusted:
                     print(
                         f"Output quality '{quality}' coarsened to {fitted:g} deg/px so the "
-                        f"region stays under {processor.MAX_FLAT_MAP_PIXELS:,} px."
+                        f"region stays under the {budget:,} px flat-map budget."
                     )
                 deg = fitted
             values["flat_resolution_deg"] = deg
             values["output_quality"] = processor.output_quality_for_resolution(deg)
+
     elif "flat_resolution_deg" in values:
         # A manual resolution means the quality label is "Custom".
         values["output_quality"] = processor.output_quality_for_resolution(
@@ -251,6 +278,16 @@ def print_config(config: processor.ProcessorConfig) -> None:
         print(
             f"Output quality:     {processor.output_quality_for_resolution(config.flat_resolution_deg)}"
         )
+        print(f"Flat interpolation: {config.flat_map_interpolation}")
+        budget = processor.flat_map_pixel_budget(config)
+        if int(getattr(config, "max_flat_map_pixels", 0) or 0) > 0:
+            print(f"Max flat pixels:    {config.max_flat_map_pixels:,} (explicit)")
+        else:
+            print(
+                f"Max flat pixels:    {budget:,} (auto, RAM tier "
+                f"{float(config.ram_limit_gb):g} GiB)"
+            )
+
     print(f"Auto-download:      {yes_no(config.auto_download)}")
     print(f"GPU acceleration:   {yes_no(config.gpu_acceleration)}")
     print(f"Night fallback:     {yes_no(config.use_night_fallback)}")

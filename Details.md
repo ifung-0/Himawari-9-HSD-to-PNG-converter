@@ -132,12 +132,36 @@ drawn on top.
 - `web_mercator_extent()` converts lat/lon bounds to Web Mercator metres via
   pyproj; `flat_map_shape()` converts the extent and the chosen degrees-per-pixel
   into output width/height; `checked_flat_map_parameters()` validates bounds and
-  the pixel budget (`MAX_FLAT_MAP_PIXELS`).
+  the effective pixel budget.
+- `flat_map_pixel_budget(config)` returns the effective budget: a positive
+  `config.max_flat_map_pixels` wins outright, otherwise it is RAM-tiered by
+  `ram_limit_gb` (<4 GiB → 30M px, <8 GiB → 80M px, <16 GiB → 200M px,
+  ≥16 GiB → 400M px). Any invalid/missing field falls back to the module
+  constant `MAX_FLAT_MAP_PIXELS` (30M), which is retained as the legacy floor
+  and the default for `flat_resolution_for_budget()`.
+- `flat_resolution_for_budget(min_lat, max_lat, min_lon, max_lon,
+  resolution_deg, max_pixels=MAX_FLAT_MAP_PIXELS)` coarsens a requested
+  resolution (coarser = larger deg/px) until the resulting Web-Mercator pixel
+  count fits `max_pixels`, returning the fitted resolution and a flag saying
+  whether it was adjusted. Every front-end (CLI, TUI, both GUIs) feeds the
+  effective budget from `flat_map_pixel_budget()` into this call, so
+  higher-RAM machines get finer maps automatically.
 - `direct_flat_map_sample_band()` samples a loaded band directly at the target
   grid using the loaded scene's own area
   (`get_array_coordinates_from_lonlat`). Because Satpy builds the area to match
   the loaded (possibly partial) segments, sampling by lat/lon stays correct even
   when only a subset of segments is downloaded.
+- Sampling is done per 256-px tile with a NaN-aware selection:
+  - **Nearest** (`config.flat_map_interpolation == "nearest"`): each output
+    pixel takes the closest valid source sample (rounds lat/lon to source
+    indices). Fast and RAM-light.
+  - **Bilinear** (the default): for each output pixel the four surrounding
+    source samples are combined by fractional distance. NaN coordinates or NaN
+    sample values make that output pixel NaN (so it falls through to the off-disk
+    basemap / fill) instead of producing misleading values. The interpolation is
+    NumPy-vectorised per tile and stays lazy, so it adds smoothness without
+    materialising the full-res flat map or changing the low-RAM pipeline.
+
 
 ---
 

@@ -261,7 +261,10 @@ def build_screens(processor: Any) -> list[tuple[str, list[Field]]]:
             Field("dask_chunk_size", "Dask chunk size", "choice", chunk_choices),
             Field("ram_limit_gb", "RAM limit (GiB)", "float"),
             Field("max_safe_png_pixels", "Max safe PNG pixels", "int"),
+            Field("max_flat_map_pixels", "Max flat-map pixels (0 = auto)", "int"),
+            Field("flat_map_interpolation", "Flat-map interpolation", "choice", ["bilinear", "nearest"]),
             Field("resampler", "Resampler", "choice", ["native", "nearest"]),
+
             Field("delete_timelapse_frames", "Delete timelapse frames", "bool"),
             Field("allow_quality_fallback", "Allow quality fallback", "bool"),
             Field("segment_aware_downloads", "Segment-aware downloads", "bool"),
@@ -435,6 +438,7 @@ _CP_OFF = 7
 _CP_BORDER = 8
 _CP_SECTION = 9
 _CP_SELECTED = 10
+_CP_VALUE = 11    # editable non-bool values (cyan-ish)
 
 
 def _init_colors() -> None:
@@ -457,6 +461,7 @@ def _init_colors() -> None:
     curses.init_pair(_CP_BORDER,    curses.COLOR_CYAN,    -1)
     curses.init_pair(_CP_SECTION,   curses.COLOR_MAGENTA, -1)
     curses.init_pair(_CP_SELECTED,  curses.COLOR_BLACK,   curses.COLOR_CYAN)
+    curses.init_pair(_CP_VALUE,     curses.COLOR_CYAN,    -1)
 
 
 def _safe_addstr(win: Any, y: int, x: int, text: str, attr: int = 0) -> None:
@@ -506,7 +511,11 @@ def _box(stdscr: Any, y: int, x: int, w: int, h: int) -> None:
 
 
 def _draw_header(stdscr: Any, title: str, subtitle: str = "") -> int:
-    """Draw a styled header bar. Returns the Y coordinate where content starts."""
+    """Draw a styled header bar with a rule under it.
+
+    Returns the Y coordinate where content should start (the title bar at row 0,
+    an optional subtitle at row 1, then a ``─`` rule, then content).
+    """
     import curses
 
     max_y, max_x = stdscr.getmaxyx()
@@ -518,8 +527,15 @@ def _draw_header(stdscr: Any, title: str, subtitle: str = "") -> int:
     if subtitle:
         _safe_addstr(stdscr, 1, 0, " " * max_x, curses.color_pair(_CP_HEADER))
         _safe_addstr(stdscr, 1, 0, f" {subtitle}"[:max_x - 1], curses.color_pair(_CP_HEADER) | curses.A_DIM)
-        return 3
-    return 2
+        rule_y = 2
+        ret = 3
+    else:
+        rule_y = 1
+        ret = 2
+    # Rule under the header so every screen feels framed.
+    if rule_y < max_y:
+        _safe_addstr(stdscr, rule_y, 0, "\u2500" * max_x, curses.color_pair(_CP_BORDER))
+    return ret
 
 
 def _draw_statusbar(stdscr: Any, text: str, help_text: str = "") -> None:
@@ -563,18 +579,28 @@ def _menu(stdscr: Any, title: str, items: list[str], subtitle: str = "", start: 
             is_selected = index == pos
 
             if item == "-" or item == "\u2500" * len(item):
-                _hline(stdscr, top + offset, max_x)
+                # Dim accent rule instead of a bright separator.
+                _safe_addstr(stdscr, top + offset, 0, "\u2500" * max_x, curses.color_pair(_CP_BORDER))
                 continue
 
             if is_selected:
                 attr = curses.color_pair(_CP_SELECTED) | curses.A_BOLD
-                prefix = " \u25b6 "
+                prefix = "\u25b6 "
             else:
-                attr = 0
-                prefix = "   "
+                attr = curses.color_pair(_CP_VALUE)
+                prefix = "  "
 
-            text = f"{prefix}{item}"
-            _safe_addstr(stdscr, top + offset, 0, text[:max_x - 1], attr)
+            row = top + offset
+            # Full-width selection highlight fill.
+            _safe_addstr(stdscr, row, 0, " " * max_x, attr)
+            _safe_addstr(stdscr, row, 0, f"{prefix}{item}"[: max_x - 1], attr)
+            # Right-aligned index help on the selected row.
+            if is_selected and max_x > 10:
+                label = f"{index + 1}/{len(items)}"
+                _safe_addstr(
+                    stdscr, row, max(0, max_x - len(label) - 1), label,
+                    curses.color_pair(_CP_SELECTED) | curses.A_BOLD,
+                )
 
         _draw_statusbar(stdscr, "Enter select | q/Esc back | ? help")
         stdscr.refresh()
@@ -597,6 +623,7 @@ def _menu(stdscr: Any, title: str, items: list[str], subtitle: str = "", start: 
 
 
 def _show_help(stdscr: Any) -> None:
+    """Show the keyboard reference inside a styled box."""
     import curses
 
     lines = [
@@ -609,7 +636,7 @@ def _show_help(stdscr: Any) -> None:
         ("  q or Esc               go back / cancel", 0),
         ("", 0),
         ("Editing a setting", _CP_SECTION),
-        ("  \u25cf / \u25cb toggles      Enter toggles booleans", 0),
+        ("  \u25cb / \u25cf toggles      Enter toggles booleans", 0),
         ("  List settings          Left/Right cycle values", 0),
         ("  Text / number fields   Enter opens a prompt", 0),
         ("                         Backspace edits, Enter confirms", 0),
@@ -618,11 +645,18 @@ def _show_help(stdscr: Any) -> None:
     ]
     stdscr.erase()
     max_y, max_x = stdscr.getmaxyx()
+    inner_w = max((len(t) for t, _ in lines), default=20) + 4
+    width = max(inner_w, min(64, max_x - 2))
+    height = min(max_y - 2, len(lines) + 4)
+    y0 = max(0, (max_y - height) // 2)
+    x0 = max(0, (max_x - width) // 2)
+    _box(stdscr, y0, x0, width, height)
     for i, (line, attr_id) in enumerate(lines):
-        if i >= max_y:
+        gy = y0 + 1 + i
+        if gy >= y0 + height - 1:
             break
         attr = curses.color_pair(attr_id) if attr_id else curses.A_BOLD if i == 0 else 0
-        _safe_addstr(stdscr, i, 0, line[:max_x - 1], attr)
+        _safe_addstr(stdscr, gy, x0 + 2, line[: width - 4], attr)
     stdscr.refresh()
     stdscr.getch()
 
@@ -704,17 +738,23 @@ def _reconcile_output_quality(state: "TuiState", attr: str) -> None:
         if deg is not None:
             if proc.normalized_map_view(state.values.get("map_view", proc.MAP_VIEW)) == "flat":
                 try:
+                    # Honour the effective (RAM-tiered or explicit) pixel budget,
+                    # not just the legacy floor.
+                    provisional = proc.ProcessorConfig(**state.values)
+                    budget = proc.flat_map_pixel_budget(provisional)
                     deg, _adjusted = proc.flat_resolution_for_budget(
                         float(state.values.get("flat_min_lat", proc.FLAT_MIN_LAT)),
                         float(state.values.get("flat_max_lat", proc.FLAT_MAX_LAT)),
                         float(state.values.get("flat_min_lon", proc.FLAT_MIN_LON)),
                         float(state.values.get("flat_max_lon", proc.FLAT_MAX_LON)),
                         deg,
+                        max_pixels=budget,
                     )
                 except Exception:
                     pass
             state.values["flat_resolution_deg"] = deg
             state.values["output_quality"] = proc.output_quality_for_resolution(deg)
+
     elif attr == "flat_resolution_deg":
         state.values["output_quality"] = proc.output_quality_for_resolution(
             state.values.get("flat_resolution_deg")
@@ -782,23 +822,32 @@ def _settings_screen(stdscr: Any, state: TuiState, title: str, fields: list[Fiel
             elif field.kind == "choice":
                 val_attr = curses.color_pair(_CP_HIGHLIGHT)
             else:
-                val_attr = 0
+                val_attr = curses.color_pair(_CP_VALUE)
 
-            label_part = f"  {field.label:<{label_width}}"
-            value_part = f"{value}"
+            row = top + offset
+            label_display = f"{field.label:<{label_width}}"
+            value_part = str(value)
 
             if is_selected:
-                line = f"\u25b6 {field.label:<{label_width}} {value_part}"
-                _safe_addstr(stdscr, top + offset, 0, f"\u25b6 ", curses.color_pair(_CP_SELECTED) | curses.A_BOLD)
-                _safe_addstr(stdscr, top + offset, 2, f"{field.label:<{label_width}}", curses.color_pair(_CP_SELECTED) | curses.A_BOLD)
-                _safe_addstr(stdscr, top + offset, label_width + 3, value_part, curses.color_pair(_CP_SELECTED) | val_attr)
+                # Full-row selection fill with a distinct cursor.
+                _safe_addstr(stdscr, row, 0, " " * max_x, curses.color_pair(_CP_SELECTED) | curses.A_BOLD)
+                _safe_addstr(stdscr, row, 0, "\u25b6 " + label_display, curses.color_pair(_CP_SELECTED) | curses.A_BOLD)
+                _safe_addstr(stdscr, row, 2 + label_width + 1, value_part[: max_x - (4 + label_width)],
+                             curses.color_pair(_CP_SELECTED) | val_attr)
             else:
-                line = f"  {field.label:<{label_width}} {value_part}"
-                _safe_addstr(stdscr, top + offset, 0, f"  {field.label:<{label_width}}", 0)
-                _safe_addstr(stdscr, top + offset, label_width + 3, value_part, val_attr)
+                _safe_addstr(stdscr, row, 0, "  " + label_display[: max_x - 2], 0)
+                _safe_addstr(stdscr, row, 2 + label_width + 1, value_part[: max_x - (4 + label_width)], val_attr)
+
+        # Focused field's help text on a separator line, if it fits.
+        help_y = top + visible
+        if help_y < max_y - 3:
+            _safe_addstr(stdscr, help_y, 0, "\u2500" * max_x, curses.color_pair(_CP_BORDER))
+            if fields[pos].help:
+                _safe_addstr(stdscr, help_y + 1, 1, f"\u2139 {fields[pos].help}"[: max_x - 2], curses.color_pair(_CP_DIM))
+            _safe_addstr(stdscr, help_y + 1, max(0, max_x - 14), f"[{pos + 1}/{len(fields)}]", curses.color_pair(_CP_DIM))
 
         if status:
-            _draw_statusbar(stdscr, status, fields[pos].help or "q/Esc to go back")
+            _draw_statusbar(stdscr, status, "")
         else:
             _draw_statusbar(stdscr, "", fields[pos].help or "q/Esc to go back")
         stdscr.refresh()
@@ -858,20 +907,36 @@ def _folders_screen(stdscr: Any, state: TuiState) -> None:
 
 
 def _review_screen(stdscr: Any, state: TuiState) -> None:
+    """Review every setting, grouped under the same screen labels as the
+    settings pages. Booleans are colorized (ON green / off white)."""
     import curses
 
-    lines: list[str] = [
-        f"  Output folder: {state.output_dir}",
-        f"  Temp folder:   {state.temp_dir}",
-        "",
+    # Build grouped display lines: (text, attr_id) where attr_id is a color-pair
+    # id or None. Section headers use _CP_SECTION; value rows carry their own.
+    lines: list[tuple[str, int | None]] = [
+        ("  Output folder: " + str(state.output_dir), None),
+        ("  Temp folder:   " + str(state.temp_dir), None),
+        ("", None),
     ]
+    # Order settings by the screen they belong to, preserving in-screen order.
+    screen_attrs: list[tuple[str, str]] = []
+    for _label, fields in state.screens:
+        for field in fields:
+            screen_attrs.append((_label, field.attr))
+    for _label, attr in screen_attrs:
+        if attr not in state.values:
+            continue
+        val = state.values[attr]
+        display = format_value("bool", val) if isinstance(val, bool) else str(val)
+        lines.append((f"  {attr} = {display}", None))
+    # Leftover keys that are not exposed in any screen.
+    known = {attr for _label, attr in screen_attrs}
     for key in sorted(state.values.keys()):
-        val = state.values[key]
-        if isinstance(val, bool):
-            display = format_value("bool", val)
-        else:
-            display = str(val)
-        lines.append(f"  {key} = {display}")
+        if key not in known:
+            val = state.values[key]
+            display = format_value("bool", val) if isinstance(val, bool) else str(val)
+            lines.append((f"  {key} = {display}", None))
+
     pos = 0
     while True:
         stdscr.erase()
@@ -884,16 +949,19 @@ def _review_screen(stdscr: Any, state: TuiState) -> None:
             index = pos + offset
             if index >= len(lines):
                 break
-            line = lines[index]
-            # Colorize bool values in review
-            if " = " in line:
-                key_part, val_part = line.split(" = ", 1)
-                if val_part.strip() in ("\u25cf ON ", "\u25cb off"):
-                    attr = curses.color_pair(_CP_ON) if "\u25cf" in val_part else curses.color_pair(_CP_OFF)
+            text, _ = lines[index]
+            # Section separators are inserted as real group headers below.
+            # Colorize boolean values (ON/OFF) in review.
+            if " = " in text:
+                key_part, val_part = text.split(" = ", 1)
+                stripped = val_part.strip()
+                if stripped in ("\u25cf ON", "\u25cb off"):
+                    attr = curses.color_pair(_CP_ON) if "\u25cf" in stripped else curses.color_pair(_CP_OFF)
                     _safe_addstr(stdscr, top + offset, 0, f"{key_part} = ", 0)
-                    _safe_addstr(stdscr, top + offset, len(key_part) + 3, val_part[:max_x - len(key_part) - 4], attr)
+                    _safe_addstr(stdscr, top + offset, len(key_part) + 3,
+                                 val_part[: max_x - len(key_part) - 4], attr)
                     continue
-            _safe_addstr(stdscr, top + offset, 0, line[:max_x - 1])
+            _safe_addstr(stdscr, top + offset, 0, text[: max_x - 1])
 
         _draw_statusbar(stdscr, "Up/Down scroll | q/Esc back")
         stdscr.refresh()

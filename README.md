@@ -330,14 +330,59 @@ could silently flip a native or regional choice back to a full flat map).
 - **Output Quality** — a friendly resolution control for flat maps: higher
   quality means finer degrees-per-pixel, i.e. **higher resolution** (more
   detail, larger file, slower). It fills the `deg/px` box; typing a value by
-  hand switches the dropdown to *Custom*. If a quality would exceed the safe
-  flat-map pixel budget for the chosen region, the GUI coarsens it to the finest
+  hand switches the dropdown to *Custom*. If a quality would exceed the flat-map
+  pixel budget for the chosen region, the GUI coarsens it to the finest
   resolution that still fits and logs the adjustment. **Native output is always
   at the satellite's full sensor resolution** (already the highest quality), so
   this control affects flat / Zoom Earth maps.
+- **Flat-map interpolation** — flat maps are sampled from the satellite
+  directly. Use **Bilinear** (the default) for smooth, blended edges, or
+  **Nearest** for a faster, crisper blocky look with slightly lower RAM. See
+  [Flat-map resolution & quality](#flat-map-resolution--quality).
 - **Zoom Earth-style flat map** — areas the satellite cannot see are now filled
   with a natural coloured basemap (deep-blue ocean, green/tan land) instead of a
   dull grey patch, so off-disk regions look like a real map.
+
+### Flat-map resolution & quality
+
+Flat maps let you trade pixel budget against detail. The processor keeps a RAM
+ceiling on how many pixels a flat map may request, and coarsens the resolution
+to stay under it.
+
+**Quality presets** (deg/px, smaller = finer = higher resolution):
+
+| Preset | deg/px | Notes |
+| --- | --- | --- |
+| Standard | 0.05 | Default |
+| High | 0.03 | Finer detail |
+| Very High | 0.015 | Great on a big screen |
+| Ultra High | 0.01 | Very large flat map |
+| Native 1 km (very large) | 0.009 | Very large flat map |
+| Native 0.5 km (extreme, GeoTIFF) | 0.005 | Extreme size — auto-switches to GeoTIFF |
+
+**RAM-tiered pixel budget.** When **Max flat pixels** is left at `0` (auto), the
+allowed output size scales with the RAM limit you set (`--ram-limit-gb`):
+
+| RAM limit | Allowed flat-map pixels |
+| --- | --- |
+| < 4 GiB | 30,000,000 px |
+| < 8 GiB | 80,000,000 px |
+| < 16 GiB | 200,000,000 px |
+| ≥ 16 GiB | 400,000,000 px |
+
+Setting **Max flat pixels** to a positive value overrides the auto tier. If a
+chosen resolution would exceed the budget, the app coarsens it to the finest
+resolution that still fits (and logs the adjustment). At the top of the budget
+table, **Native 1 km** and **Native 0.5 km** are only reachable for small
+regions or on high-RAM machines; on a low-RAM machine a global
+*Native 0.5 km* flat map silently coarsens to what fits.
+
+> **PNG → GeoTIFF fallback:** if the final image would exceed
+> **Max PNG pixels** (default ~40 MP), the output is written as a GeoTIFF
+> (`.tif`) instead of a `.png`. That keeps low-RAM machines safe while still
+> allowing the highest-resolution outputs. The CLI exposes these via
+> `--max-flat-pixels` and `--flat-interpolation {bilinear,nearest}`.
+
 
 #### Overlays, Labels, and Output
 
@@ -445,11 +490,12 @@ python himawari_cli.py --run --map-view flat --zoom-earth-style yes --map-labels
 python himawari_cli.py --run --gpu-acceleration yes --composite "True Color Reproduction Image"
 ```
 
-Use `--quality Draft (fastest)`/`Low`/`Standard`/`High`/`Ultra (slowest)` for a
-friendly flat-map resolution (higher = higher resolution). It overrides
-`--flat-resolution-deg` when both are given; native output is always full sensor
-resolution. The live/HD satellite layers were removed, so there is no
-`--satellite-layer` flag any more — the standard layer is always used.
+Use `--quality Standard`/`High`/`Very High`/`Ultra High`/`Native 1 km (very
+large)`/`Native 0.5 km (extreme, GeoTIFF)` for a friendly flat-map resolution
+(higher = higher resolution). It overrides `--flat-resolution-deg` when both are
+given; native output is always full sensor resolution. The live/HD satellite
+layers were removed, so there is no `--satellite-layer` flag any more — the
+standard layer is always used.
 
 If you enable GPU acceleration from the CLI, choose one of the two supported
 true-color products. For B13, B11/SO2, and other single-band or specialty RGB
@@ -1023,8 +1069,8 @@ reader dependencies.
 - **Choose your border thickness and label text size.** Both are exposed in
   every interface — GUI spinboxes, the Simple GUI, CLI (`--border-width`,
   `--map-label-size`), and TUI — and are honored at every resolution.
-- **New Output Quality control.** A friendly *Draft → Ultra* selector for
-  flat-map resolution: higher quality = higher resolution (finer
+- **New Output Quality control.** A friendly *Standard → Ultra High* selector
+  for flat-map resolution: higher quality = higher resolution (finer
   degrees-per-pixel, larger file, slower). It fills the `deg/px` value; editing
   the value by hand switches it to *Custom*. Available in the GUI, Simple GUI,
   CLI (`--quality`), and TUI. Native output is always full sensor resolution.
