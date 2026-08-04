@@ -186,5 +186,85 @@ def test_bilinear_default_keeps_offdisk_nan(monkeypatch):
     assert np.all(np.isnan(out))
 
 
+# ---------------------------------------------------------------------------
+# Bilinear edge fallback (Fix #4): the +1 neighbour clamps back to the last
+# valid row/col so a thin ring of valid edge pixels is not dropped to the fill
+# path, which showed up as a subtle seam at the disk limb.
+# ---------------------------------------------------------------------------
+def test_bilinear_edge_clamps_to_last_row_col(monkeypatch):
+    source = np.array(
+        [
+            [1.0, 2.0, 3.0],
+            [4.0, 5.0, 6.0],
+            [7.0, 8.0, 9.0],
+        ],
+        dtype=np.float32,
+    )
+    src_area, tgt_area = _make_areas()
+    monkeypatch.setattr(p, "flat_map_tile_lonlat", _tile_centres_lonlat)
+    out = p.sample_source_band_tile(source, src_area, tgt_area, 0, 3, 0, 3, interpolation="bilinear")
+    # Bottom-right target centre (2.5, 2.5) needs source rows 2..3 / cols 2..3;
+    # source is 3x3 so the +1 corner no longer walks off. The clamped stencil
+    # is just source[2,2] == 9 (previously this pixel was dropped to NaN).
+    assert out[2, 2] == pytest.approx(9.0)
+    # The rest of the edge row/col must also be finite (never NaN).
+    assert np.all(np.isfinite(out[-1, :]))
+    assert np.all(np.isfinite(out[:, -1]))
+
+
+# ---------------------------------------------------------------------------
+# Budget coarsening + preset snapping (Fixes #1/#2/#3)
+# ---------------------------------------------------------------------------
+def test_flat_resolution_for_budget_coarsens_and_snaps():
+    # A resolution/bounds combination that exceeds a small budget must coarsen
+    # to a resolution that fits, and report adjusted=True.
+    fitted, adjusted = p.flat_resolution_for_budget(
+        -60.0, 60.0, 80.0, 200.0, 0.005, max_pixels=10_000_000
+    )
+    assert adjusted
+    assert fitted > 0.005
+    h, w = p.flat_map_shape(-60.0, 60.0, 80.0, 200.0, fitted)
+    assert h * w <= 10_000_000
+
+    # The coarsened value is a discrete preset step (0.005 grid), so it can be
+    # re-labelled through output_quality_for_resolution.
+    p.output_quality_for_resolution(fitted)  # must not raise
+
+
+def test_flat_resolution_for_budget_unchanged_when_within_budget():
+    res, adjusted = p.flat_resolution_for_budget(
+        -20.0, 20.0, 100.0, 160.0, 0.1, max_pixels=100_000_000
+    )
+    assert not adjusted
+    assert res == pytest.approx(0.1)
+
+
+def test_snapped_quality_resolution_for():
+    # An exact preset snaps to itself.
+    assert p.snapped_quality_resolution_for(0.05) == pytest.approx(0.05)
+    # A value just coarser-or-equal to a preset snaps up to that preset.
+    assert p.snapped_quality_resolution_for(0.030000001) == pytest.approx(0.03)
+    # Coarser than the loosest preset -> None (nothing coarser available).
+    assert p.snapped_quality_resolution_for(0.2) is None
+    # Non-finite junk -> None.
+    assert p.snapped_quality_resolution_for(float("nan")) is None
+
+
+def test_output_quality_for_resolution_tolerance():
+    # Named presets round-trip and slightly-off floats still resolve (Fix #2).
+    for name, deg in p.OUTPUT_QUALITY_LEVELS:
+        assert p.output_quality_for_resolution(deg) == name
+    assert p.output_quality_for_resolution(0.030000001) == "High"
+    assert p.output_quality_for_resolution(0.0500001) == "Standard"
+    # A true non-preset value reports the Custom label.
+    assert p.output_quality_for_resolution(0.0432) == p.CUSTOM_QUALITY_LABEL
+
+
+def test_output_quality_resolution_deg_unknown_is_none():
+    assert p.output_quality_resolution_deg("Does Not Exist") is None
+    assert p.output_quality_resolution_deg(p.CUSTOM_QUALITY_LABEL) is None
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+

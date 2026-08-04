@@ -195,7 +195,7 @@ def cycle_choice(choices: list[str], current: Any, direction: int) -> Any:
 def build_screens(processor: Any) -> list[tuple[str, list[Field]]]:
     """Build the grouped settings screens using the engine's live choice lists."""
     composites = sorted(processor.COMPOSITE_BANDS.keys())
-    quality_levels = list(processor.output_quality_names())
+    quality_levels = [processor.CUSTOM_QUALITY_LABEL, *list(processor.output_quality_names())]
     chunk_choices = list(processor.DASK_CHUNK_CHOICES)
     crosshair_types = list(processor.CROSSHAIR_TYPES)
     overlay_themes = list(processor.OVERLAY_THEMES.keys())
@@ -587,7 +587,7 @@ def _menu(stdscr: Any, title: str, items: list[str], subtitle: str = "", start: 
                 attr = curses.color_pair(_CP_SELECTED) | curses.A_BOLD
                 prefix = "\u25b6 "
             else:
-                attr = curses.color_pair(_CP_VALUE)
+                attr = curses.color_pair(_CP_DIM)
                 prefix = "  "
 
             row = top + offset
@@ -908,34 +908,45 @@ def _folders_screen(stdscr: Any, state: TuiState) -> None:
 
 def _review_screen(stdscr: Any, state: TuiState) -> None:
     """Review every setting, grouped under the same screen labels as the
-    settings pages. Booleans are colorized (ON green / off white)."""
+    settings pages. Section headers use _CP_SECTION; booleans are colorized."""
     import curses
 
-    # Build grouped display lines: (text, attr_id) where attr_id is a color-pair
-    # id or None. Section headers use _CP_SECTION; value rows carry their own.
-    lines: list[tuple[str, int | None]] = [
-        ("  Output folder: " + str(state.output_dir), None),
-        ("  Temp folder:   " + str(state.temp_dir), None),
-        ("", None),
-    ]
-    # Order settings by the screen they belong to, preserving in-screen order.
-    screen_attrs: list[tuple[str, str]] = []
-    for _label, fields in state.screens:
+    # Build grouped display lines: (text, attr_id) where attr_id is a curses
+    # color-pair id.  0 = default, _CP_SECTION = magenta, _CP_ON/_CP_OFF etc.
+    lines: list[tuple[str, int]] = []
+    lines.append(("  Output folder: " + str(state.output_dir), 0))
+    lines.append(("  Temp folder:   " + str(state.temp_dir), 0))
+    lines.append(("", 0))
+
+    # Group settings under their screen labels with section headers.
+    for label, fields in state.screens:
+        # Section header line — rendered in magenta below.
+        lines.append((f"  \u2500 {label} " + "\u2500" * max(0, 38 - len(label)), _CP_SECTION))
         for field in fields:
-            screen_attrs.append((_label, field.attr))
-    for _label, attr in screen_attrs:
-        if attr not in state.values:
-            continue
-        val = state.values[attr]
-        display = format_value("bool", val) if isinstance(val, bool) else str(val)
-        lines.append((f"  {attr} = {display}", None))
+            if field.attr not in state.values:
+                continue
+            val = state.values[field.attr]
+            if isinstance(val, bool):
+                display = format_value("bool", val)
+                attr = _CP_ON if val else _CP_OFF
+            elif field.kind == "choice":
+                display = str(val)
+                attr = _CP_HIGHLIGHT
+            else:
+                display = str(val)
+                attr = _CP_VALUE
+            lines.append((f"    {field.label}: {display}", attr))
+        lines.append(("", 0))
+
     # Leftover keys that are not exposed in any screen.
-    known = {attr for _label, attr in screen_attrs}
-    for key in sorted(state.values.keys()):
-        if key not in known:
+    known = {field.attr for _, fields in state.screens for field in fields}
+    extras = [k for k in sorted(state.values.keys()) if k not in known]
+    if extras:
+        lines.append(("  \u2500 Other settings " + "\u2500" * 24, _CP_SECTION))
+        for key in extras:
             val = state.values[key]
             display = format_value("bool", val) if isinstance(val, bool) else str(val)
-            lines.append((f"  {key} = {display}", None))
+            lines.append((f"    {key}: {display}", 0))
 
     pos = 0
     while True:
@@ -949,19 +960,9 @@ def _review_screen(stdscr: Any, state: TuiState) -> None:
             index = pos + offset
             if index >= len(lines):
                 break
-            text, _ = lines[index]
-            # Section separators are inserted as real group headers below.
-            # Colorize boolean values (ON/OFF) in review.
-            if " = " in text:
-                key_part, val_part = text.split(" = ", 1)
-                stripped = val_part.strip()
-                if stripped in ("\u25cf ON", "\u25cb off"):
-                    attr = curses.color_pair(_CP_ON) if "\u25cf" in stripped else curses.color_pair(_CP_OFF)
-                    _safe_addstr(stdscr, top + offset, 0, f"{key_part} = ", 0)
-                    _safe_addstr(stdscr, top + offset, len(key_part) + 3,
-                                 val_part[: max_x - len(key_part) - 4], attr)
-                    continue
-            _safe_addstr(stdscr, top + offset, 0, text[: max_x - 1])
+            text, attr = lines[index]
+            pair = curses.color_pair(attr) if attr else 0
+            _safe_addstr(stdscr, top + offset, 0, text[: max_x - 1], pair)
 
         _draw_statusbar(stdscr, "Up/Down scroll | q/Esc back")
         stdscr.refresh()
@@ -1034,7 +1035,7 @@ def _main_loop(stdscr: Any, state: TuiState) -> None:
         display_status = status or "Choose an action." + unsaved
         index = _menu(stdscr, title, items, display_status)
         status = ""
-        if index in (-1, 14):  # Esc/q or Quit
+        if index in (-1, 13):  # Esc/q or Quit
             if state.dirty and _confirm(stdscr, "Save changes before quitting?"):
                 status = state.save()
             return

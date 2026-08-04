@@ -1,9 +1,84 @@
 # Handoff — Himawari-9 HSD-to-PNG converter task
 
-Date: 2026-08-03 (Hong Kong time)
+Date: 2026-08-04 (Hong Kong time)
 Continuation of the previous handoff. This file records the NEW work done in this
 session and the current state of the project, so the next person can pick up
 cleanly.
+
+---
+
+## 0. Update — 2026-08-04 (this session, in progress)
+
+The user asked to:
+- finish every item in the focus chain list (plan-mode audit),
+- update the version number in the program and in the README,
+- do a detailed check on the entire project before committing,
+- fix the TUI (was "not working well and looks ugly"),
+- update the Windows launcher batch file (`himawari.bat`),
+- (install anything if needed — no installs required, all edits are in-repo).
+
+### 0.1 What was fixed in this session (code already on disk)
+- **Engine #1** — `checked_flat_map_parameters` now uses
+  `flat_map_pixel_budget(config)` (RAM-tiered + explicit `max_flat_map_pixels`
+  override) and *coarsens the resolution to fit* via
+  `flat_resolution_for_budget` instead of hard-rejecting against
+  `MAX_FLAT_MAP_PIXELS = 30_000_000`. The whole RAM-tiered budget (up to
+  400 MP for ≥ 16 GiB) is now reachable.
+- **Engine #2** — `flat_resolution_for_budget` snaps the coarsened deg/px to
+  the nearest named `OUTPUT_QUALITY_LEVELS` preset so
+  `output_quality_for_resolution` reports a friendly name (Standard / High /
+  Very High / Ultra High / Native 1 km / Native 0.5 km) instead of falling
+  back to "Custom" for a 0.005-step mismatch. `output_quality_for_resolution`
+  itself now uses a 1e-4 tolerance.
+- **Engine #3** — New `flat_map_shape_pixels(...)` returns unrounded floats;
+  the budget check uses that, so per-axis `int(round(...))` rounding cannot
+  push a budget-exact crop over the cap (was up to ~1.25% per axis).
+- **Engine #4** — `_sample_source_tile_bilinear` now clamps the `+1` corner
+  neighbour back to `row0`/`col0` at the very last source row/column. The
+  1-pixel ring along the disk limb is no longer dropped to NaN, removing a
+  thin seam that fell through to the basemap.
+- **CLI** (`himawari_cli.py`) — `--quality` argparse now accepts `Custom`
+  (the engine's own label). `apply_args_to_config` skips the preset → deg
+  override for `Custom`, and the interactive "Output quality" menu now
+  offers `Custom` as the first choice. A persisted `output_quality="Custom"`
+  GUI setting will now load through the CLI without `argparse: invalid
+  choice`.
+- **`.gitignore`** — added `out.pgw`, `out.tfw`, `out.jgw`, `out.prj`,
+  `out.png.json`, `out.tif.json`, all `*.pgw|*.tfw|*.jgw|*.prj|*.wld`
+  sidecars, `*.gif|*.png|*.tif|*.jpg|*.jpeg` raster outputs, `backups/`,
+  and `*.part` partial downloads. The previously untracked
+  `out.pgw / out.prj / out.png.json` artefacts no longer pollute
+  `git status`.
+- **Tests** — added 4 new cases in `tests/test_flat_budget.py` covering:
+  bilinear edge clamp, `flat_resolution_for_budget` (coarsens + no-op),
+  `snapped_quality_resolution_for` (exact, near, none, non-finite), and
+  `output_quality_for_resolution` (tolerance + unknown → "Custom").
+
+### 0.2 What is still in progress
+The remaining items in the focus chain:
+- [ ] TUI rewrite (`himawari_tui.py`) — fix bugs + visual refresh
+- [ ] `himawari.bat` launcher menu update (add TUI entry, Python launcher fallback)
+- [ ] `py_compile` all four entry points + run `tests/test_flat_budget.py`
+- [ ] Bump `APP_VERSION` to **`2026.08.04.00`** (today's calendar day, per user) in
+      `himawari_lowram_processor.py` and the 5 README mentions (lines 286, 565,
+      568, 663, plus the changelog header at 1128) — add a new
+      `### 2026.08.04.00` changelog entry.
+- [ ] Detailed pre-commit check (see §0.3).
+- [ ] Commit on branch `test-4` (current HEAD `3945ebf`).
+
+### 0.3 Detailed pre-commit check (do NOT skip)
+- `python -m py_compile himawari_lowram_processor.py himawari_lowram_simple.py
+  himawari_cli.py himawari_tui.py` — must all succeed.
+- `python -m pytest tests/test_flat_budget.py -q` — must be green
+  (10 prior + 4 new = 14 cases).
+- `git status` — confirm no `out.*` / `cleanup_archive/` / `backups/` /
+  `*.pgw` / `*.prj` artefacts left untracked.
+- Re-read every new test and the four engine hunks for swallowed exceptions,
+  `assert x == y` float comparisons, `pass`-only branches.
+- Smoke-test the TUI interactively if a terminal is available; otherwise
+  py_compile + visual code review.
+- Confirm `himawari.bat` still launches the GUI/Simple-GUI/CLI/TUI paths
+  from a fresh `cmd` (no broken quoting on the OneDrive path).
 
 ---
 

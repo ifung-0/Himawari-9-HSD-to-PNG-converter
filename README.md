@@ -283,7 +283,7 @@ python check_environment.py --auto
 checkenv.bat
 ```
 
-Expected current version: **`2026.06.17.08`**. If `--version` shows an older
+Expected current version: **`2026.08.04.00`**. If `--version` shows an older
 value, the machine is not running the latest update. If `--plain` reports a
 different Python than the one used to launch the GUI, use `run_gui.bat`,
 `run_cli.bat`, `runcli.bat`, `check_environment.bat`, or `checkenv.bat` so the
@@ -562,10 +562,10 @@ python himawari_cli.py --version
 python check_environment.py --plain
 ```
 
-Current fixed build: **`2026.06.17.08`**. Processing logs should include:
+Current fixed build: **`2026.08.04.00`**. Processing logs should include:
 
 ```
-App version: 2026.06.17.08
+App version: 2026.08.04.00
 ```
 
 This build accepts Himawari-8 and Himawari-9 raw HSD file names and NOAA S3
@@ -660,7 +660,7 @@ executable shown by the checker when installing or launching the app.
 ### Wrong version or old files
 
 **Symptom:** a friend says the fix is installed, but logs do not show
-`App version: 2026.06.17.08`.
+`App version: 2026.08.04.00`.
 
 **Likely cause:** their folder is still on an old commit, or they downloaded a
 ZIP before the latest push.
@@ -1124,6 +1124,38 @@ reader dependencies.
   - Colour science verified: no yellow/brown disk bug, no hue skew. The
     enhancement chain stays neutral on grey patches, keeps ocean blue, and
     preserves clean white clouds. These properties are now locked in by tests.
+
+### 2026.08.04.00 — RAM-tiered flat-map budget, bilinear limb fix, TUI refresh
+
+- **RAM-tiered flat-map budget is now reachable.** `checked_flat_map_parameters`
+  now uses the effective RAM-tiered budget (up to 400 Mpx for ≥ 16 GiB RAM)
+  instead of the old hard 30 Mpx cap, and automatically coarsens the resolution
+  to fit. The new tiered budget system actually works end-to-end.
+- **Preset-snapping after coarsening.** After budget-driven coarsening, the
+  resolution snaps to the nearest named quality preset (`Standard`, `High`, etc.)
+  so the TUI/CLI "Output quality" field reports the friendly name instead of
+  `Custom`.
+- **Unrounded pixel budget check.** Budget checks now use unrounded pixel counts,
+  so per-axis `int(round(...))` rounding can never push a budget-exact crop over
+  the cap.
+- **Bilinear limb seam fix.** The bilinear sampler now clamps the `+1` corner
+  neighbour at the very last source row/column instead of marking those edge
+  pixels invalid. The 1-pixel ring along the disk limb no longer falls through
+  to the basemap.
+- **CLI accepts "Custom" quality.** `--quality Custom` is now accepted by
+  argparse, and the interactive settings menu offers `Custom` as the first
+  quality choice.
+- **TUI refresh.** Fixed a critical bug where the "Quit" menu entry was
+  unreachable (off-by-one index). Non-selected menu items are now dim instead of
+  cyan. The review screen groups settings under section headers with colorized
+  values. Output quality now includes "Custom" in its choice list.
+- **`.gitignore` cleanup.** Added `*.pgw`, `*.prj`, `*.tfw`, `*.jgw`, `*.wld`,
+  `*.json` sidecars, `*.gif`, `*.png`, `*.tif`, `*.jpg`, `*.part`, `backups/`,
+  and `cleanup_archive/`.
+- **New tests.** 4 new test cases for budget coarsening + preset snapping,
+  bilinear edge clamping, and quality label resolution tolerance.
+- **`.gitignore` cleaned.** Stale `out.pgw`/`out.prj`/`out.png.json` artefacts
+  no longer pollute `git status`.
 
 ### 2026.06.17.08 — Text interface (TUI), smarter Quick Fix, and reliability fixes
 

@@ -127,14 +127,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--quality",
         dest="output_quality",
-        choices=[name for name, _deg in processor.OUTPUT_QUALITY_LEVELS],
+        choices=[processor.CUSTOM_QUALITY_LABEL, *[name for name, _deg in processor.OUTPUT_QUALITY_LEVELS]],
         default=None,
         help=(
             "Flat-map output quality (higher = higher resolution). Sets the "
             "degrees-per-pixel; overrides --flat-resolution-deg when both are given. "
+            "Use 'Custom' together with --flat-resolution-deg for a free choice, or "
+            "on its own it simply keeps the current/default resolution. "
             "Native output is always full sensor resolution."
         ),
     )
+
 
 
     parser.add_argument("--auto-download", type=parse_bool, default=None)
@@ -210,7 +213,7 @@ def config_from_args(args: argparse.Namespace) -> processor.ProcessorConfig:
     # The friendly quality level drives the flat-map resolution (and wins over an
     # explicit --flat-resolution-deg). Higher quality == finer degrees-per-pixel.
     quality = getattr(args, "output_quality", None)
-    if quality is not None:
+    if quality is not None and quality != processor.CUSTOM_QUALITY_LABEL:
         deg = processor.output_quality_resolution_deg(quality)
         if deg is not None:
             # Keep the chosen quality runnable for the current region: coarsen it
@@ -238,11 +241,19 @@ def config_from_args(args: argparse.Namespace) -> processor.ProcessorConfig:
             values["flat_resolution_deg"] = deg
             values["output_quality"] = processor.output_quality_for_resolution(deg)
 
-    elif "flat_resolution_deg" in values:
-        # A manual resolution means the quality label is "Custom".
+    if (
+        "flat_resolution_deg" in values
+        and "output_quality" not in values
+    ):
+        # A manual resolution means the quality label follows the resolution
+        # (a named preset when it matches, otherwise "Custom"). This also covers
+        # the "Custom" quality choice: it deliberately does NOT override the
+        # resolution, so any explicit --flat-resolution-deg (or the default)
+        # is kept and the label simply reflects what it resolves to.
         values["output_quality"] = processor.output_quality_for_resolution(
             values["flat_resolution_deg"]
         )
+
     config = processor.layer_defaults_config(processor.ProcessorConfig(**values))
     try:
         processor.validate_configuration(config)
@@ -419,12 +430,14 @@ def edit_advanced_settings(config: processor.ProcessorConfig) -> processor.Proce
         values["flat_max_lon"] = prompt_float("Flat max longitude", config.flat_max_lon, -360.0)
         # Friendly quality choice fills the resolution; "Custom" asks for deg/px.
         current_quality = processor.output_quality_for_resolution(config.flat_resolution_deg)
+        quality_choices = (processor.CUSTOM_QUALITY_LABEL, *processor.output_quality_names())
         chosen_quality = prompt_choice(
             "Output quality (higher = higher resolution)",
             current_quality,
-            processor.output_quality_names(),
+            quality_choices,
         )
         quality_deg = processor.output_quality_resolution_deg(chosen_quality)
+
         if quality_deg is None:
             values["flat_resolution_deg"] = prompt_float(
                 "Flat resolution degrees/px", config.flat_resolution_deg, 0.001

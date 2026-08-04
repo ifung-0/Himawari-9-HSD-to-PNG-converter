@@ -107,7 +107,7 @@ except KeyboardInterrupt:
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-APP_VERSION = "2026.06.17.08"
+APP_VERSION = "2026.08.04.00"
 APP_DISPLAY_NAME = "Himawari-8/9 Low-RAM Processor"
 USER_URL = "https://noaa-himawari9.s3.amazonaws.com/AHI-L1b-FLDK/2024/07/25/0400/HS_H09_20240725_0400_B01_FLDK_R10_S0110.DAT.bz2"
 MODE = "Single Image"  # "Single Image" or "Timelapse"
@@ -1594,12 +1594,20 @@ def _sample_source_tile_bilinear(
     col0 = np.floor(safe_cols).astype(np.int64)
     row1 = row0 + 1
     col1 = col0 + 1
+    # Clamp the "+1" corner so sampling never walks off the last source row or
+    # column. The 2x2 stencil physically needs a second pixel only in the
+    # interpolation direction; at the very edge there is none, so we fall back
+    # to the single in-range neighbour instead of dropping the target pixel.
+    # Without this a thin ring of valid edge pixels was marked invalid and fell
+    # through to the fill path, leaving a subtle seam at the disk limb.
+    row1 = np.where(row1 < source_height, row1, row0)
+    col1 = np.where(col1 < source_width, col1, col0)
     valid = (
         finite
         & (row0 >= 0)
-        & (row1 < source_height)
+        & (row0 < source_height)
         & (col0 >= 0)
-        & (col1 < source_width)
+        & (col0 < source_width)
     )
     output = np.full(rows.shape, np.nan, dtype=np.float32)
     if not np.any(valid):
@@ -1611,6 +1619,7 @@ def _sample_source_tile_bilinear(
     c1 = col1[valid]
     dy = (rows[valid] - r0.astype(np.float64))
     dx = (cols[valid] - c0.astype(np.float64))
+
 
     row_min, row_max = int(r0.min()), int(r1.max()) + 1
     col_min, col_max = int(c0.min()), int(c1.max()) + 1
@@ -3722,6 +3731,28 @@ def positive_integer(value: object, label: str) -> int:
     return numeric
 
 
+def flat_map_shape_pixels(
+    min_lat: float,
+    max_lat: float,
+    min_lon: float,
+    max_lon: float,
+    resolution_deg: float,
+) -> tuple[float, float]:
+    """Return the unrounded flat-map pixel size ``(height, width)``.
+
+    Kept as floats so pixel-budget checks are not distorted by per-axis
+    rounding. Callers that need discrete dimensions round on the way out.
+    """
+    resolution_deg = finite_float(resolution_deg, "Flat map resolution")
+    if resolution_deg <= 0:
+        raise ValueError("Flat map resolution must be positive.")
+    left, bottom, right, top = web_mercator_extent(min_lat, max_lat, min_lon, max_lon)
+    resolution_m = flat_map_resolution_meters(resolution_deg)
+    width = float((right - left) / resolution_m)
+    height = float((top - bottom) / resolution_m)
+    return height, width
+
+
 def flat_map_shape(
     min_lat: float,
     max_lat: float,
@@ -3732,11 +3763,11 @@ def flat_map_shape(
     resolution_deg = finite_float(resolution_deg, "Flat map resolution")
     if resolution_deg <= 0:
         raise ValueError("Flat map resolution must be positive.")
-    left, bottom, right, top = web_mercator_extent(min_lat, max_lat, min_lon, max_lon)
-    resolution_m = flat_map_resolution_meters(resolution_deg)
-    width = int(round((right - left) / resolution_m))
-    height = int(round((top - bottom) / resolution_m))
+    height, width = flat_map_shape_pixels(min_lat, max_lat, min_lon, max_lon, resolution_deg)
+    width = int(round(width))
+    height = int(round(height))
     return height, width
+
 
 
 def flat_map_resolution_meters(resolution_deg: float) -> float:
@@ -3775,15 +3806,36 @@ def checked_flat_map_parameters(config: ProcessorConfig) -> tuple[float, float, 
         )
     if not (-360.0 <= min_lon <= 360.0 and -360.0 <= max_lon <= 360.0):
         raise ValueError("Flat map longitude bounds must be between -360 and 360.")
-    height, width = flat_map_shape(min_lat, max_lat, min_lon, max_lon, resolution_deg)
-    if width <= 0 or height <= 0:
+    # Use the unrounded pixel count for the budget check so the per-axis
+    # rounding in flat_map_shape does not push a budget-exact crop over the cap.
+    height_f, width_f = flat_map_shape_pixels(min_lat, max_lat, min_lon, max_lon, resolution_deg)
+    if width_f <= 0 or height_f <= 0:
         raise ValueError("Flat map bounds/resolution produce an empty output.")
-    if width * height > MAX_FLAT_MAP_PIXELS:
-        raise ValueError(
-            f"Flat map would be {width:,}x{height:,} pixels. "
-            f"Increase resolution degrees or shrink bounds to stay under {MAX_FLAT_MAP_PIXELS:,} pixels."
+    effective_budget = flat_map_pixel_budget(config)
+    if width_f * height_f > effective_budget:
+        # Try coarsening the resolution to fit the effective RAM-tiered budget
+        # (or the explicit max_flat_map_pixels). Only raise if even the loosest
+        # reasonable resolution still cannot fit.
+        fitted, adjusted = flat_resolution_for_budget(
+            min_lat, max_lat, min_lon, max_lon, resolution_deg, effective_budget
         )
+        if adjusted and fitted > 0.0:
+            fitted_height, fitted_width = flat_map_shape(min_lat, max_lat, min_lon, max_lon, fitted)
+            LOG.info(
+                "Flat map resolution coarsened from %.6g to %.6g deg/pixel "
+                "to fit the %s-pixel budget (%sx%s px).",
+                resolution_deg, fitted, f"{effective_budget:,}", fitted_width, fitted_height,
+            )
+            return min_lat, max_lat, min_lon, max_lon, fitted, fitted_height, fitted_width
+        raise ValueError(
+            f"Flat map would be {int(round(width_f)):,}x{int(round(height_f)):,} pixels "
+            f"({int(round(width_f * height_f)):,} pixels), exceeding the "
+            f"{effective_budget:,}-pixel budget. Increase the resolution degrees, shrink the "
+            "bounds, or raise Max flat pixels / the RAM limit."
+        )
+    height, width = flat_map_shape(min_lat, max_lat, min_lon, max_lon, resolution_deg)
     return min_lat, max_lat, min_lon, max_lon, resolution_deg, height, width
+
 
 
 def flat_map_pixel_budget(config: ProcessorConfig) -> int:
@@ -3849,7 +3901,21 @@ def flat_resolution_for_budget(
         # Even the coarsest loop guard is exceeded; return the loosest tried value.
         current = min(1.0, current)
         adjusted = True
+
+    if adjusted:
+        # Snap the coarsened resolution to a named quality preset (coarser or
+        # equal) so output_quality_for_resolution() reports the friendly presets
+        # name instead of "Custom". Fall back to the free step value if no preset
+        # is within tolerance, so the caller still gets a usable number.
+        preset_deg = snapped_quality_resolution_for(current)
+        if preset_deg is not None:
+            # Re-check the snapped value still fits (it is coarser-or-equal, so
+            # per-axis rounding could in theory push it back up by a hair).
+            snapped_height, snapped_width = flat_map_shape(min_lat, max_lat, min_lon, max_lon, preset_deg)
+            if snapped_height * snapped_width <= budget:
+                current = preset_deg
     return current, adjusted
+
 
 
 def _format_resolution_deg(deg: float) -> str:
@@ -3873,16 +3939,45 @@ def output_quality_resolution_deg(name: str | None) -> float | None:
     return None
 
 
+def snapped_quality_resolution_for(deg: object) -> float | None:
+    """Return the finest named preset resolution that is coarser-or-equal to ``deg``.
+
+    Used after budget coarsening so a fitted resolution that is a hair away from
+    a named preset (e.g. the 0.005-step loop landing on 0.030000001) still snaps
+    back to the friendly preset name instead of reporting "Custom". Returns None
+    when no preset is coarser-or-equal within tolerance.
+
+    ``OUTPUT_QUALITY_LEVELS`` is ordered coarsest-first (largest deg first); we
+    walk from finest to coarsest and return the *smallest* preset value that is
+    still >= value, which is the tightest-fitting named preset.
+    """
+    try:
+        value = float(deg)
+    except (TypeError, ValueError):
+        return None
+    # Iterate finest-to-coarsest (reversed) so the first match is the
+    # tightest-fitting coarser-or-equal preset.  Return it immediately
+    # rather than overwriting ``best`` with progressively coarser hits.
+    for _preset_name, preset_deg in reversed(OUTPUT_QUALITY_LEVELS):
+        preset_value = float(preset_deg)
+        if preset_value >= value - 1.0e-6:
+            return preset_value
+    return None
+
+
 def output_quality_for_resolution(deg: object) -> str:
-    """Return the preset name exactly matching ``deg``, else 'Custom'."""
+    """Return the preset name matching ``deg`` (within tolerance), else 'Custom'."""
     try:
         value = float(deg)
     except (TypeError, ValueError):
         return CUSTOM_QUALITY_LABEL
+    # Use a tiny tolerance so values like 0.05 vs 0.050000001 and 0.03 from a
+    # budget coarsen step still resolve to the named preset.
     for preset_name, preset_deg in OUTPUT_QUALITY_LEVELS:
-        if float(preset_deg) == value:
+        if abs(float(preset_deg) - value) < 1.0e-4:
             return preset_name
     return CUSTOM_QUALITY_LABEL
+
 
 
 def validate_flat_map_settings(config: ProcessorConfig) -> None:
