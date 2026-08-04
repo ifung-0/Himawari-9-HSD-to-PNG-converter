@@ -576,12 +576,18 @@ class HimawariSimpleApp(h.HimawariProcessorApp):
         # Kept as an attribute so _refresh_map_style_state can disable it when
         # the native round disk view is selected (quality only affects the flat
         # map's resolution, never the native disk).
+        _initial_quality = h.output_quality_for_resolution(FLAT_RESOLUTION_DEG)
+        try:
+            _loaded_cfg, _, _ = self._load_initial_settings()
+            if _loaded_cfg is not None:
+                _initial_quality = getattr(_loaded_cfg, "output_quality", _initial_quality)
+        except Exception:
+            pass
+        self.output_quality_var = tk.StringVar(value=_initial_quality)
         ttk.Label(options_frame, text="Output quality:").grid(row=3, column=0, sticky="w", padx=4, pady=4)
         self.output_quality_combo = ttk.Combobox(
             options_frame,
             textvariable=self.output_quality_var,
-            # Only the named levels: the simple GUI has no manual deg/px field, so
-            # "Custom" would be meaningless here.
             values=[name for name, _deg in h.OUTPUT_QUALITY_LEVELS],
             state="readonly",
             width=16,
@@ -595,16 +601,16 @@ class HimawariSimpleApp(h.HimawariProcessorApp):
         # Typhoon tracks + colour chooser (drawn only when track data is found).
         ttk.Checkbutton(
             options_frame, text="Typhoon tracks", variable=self.typhoon_tracks_var
-        ).grid(row=3, column=0, padx=4, pady=4, sticky="w")
-        ttk.Label(options_frame, text="Track colour:").grid(row=3, column=1, sticky="w", padx=4, pady=4)
+        ).grid(row=4, column=0, padx=4, pady=4, sticky="w")
+        ttk.Label(options_frame, text="Track colour:").grid(row=4, column=1, sticky="w", padx=4, pady=4)
         ttk.Entry(options_frame, textvariable=self.typhoon_color_var, width=10).grid(
-            row=3, column=2, padx=4, pady=4, sticky="w"
+            row=4, column=2, padx=4, pady=4, sticky="w"
         )
         ttk.Button(
             options_frame,
             text="Choose...",
             command=lambda: self._choose_color(self.typhoon_color_var, "Choose typhoon track colour", h.TYPHOON_TRACK_COLOR),
-        ).grid(row=3, column=3, padx=4, pady=4)
+        ).grid(row=4, column=3, padx=4, pady=4)
 
         # Flat-map region (kept simple: just the four bound fields + Pick Region).
         # The entries and button are kept as attributes so
