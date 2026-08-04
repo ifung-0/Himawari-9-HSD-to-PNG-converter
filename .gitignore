@@ -51,3 +51,6 @@ out.tif.json
 # Partial / in-progress downloads and temp writes
 *.part
 
+
+# Temporary smoke tests
+test_quick.py
