@@ -67,16 +67,43 @@ The remaining items in the focus chain:
 - [ ] Commit on branch `test-4` (current HEAD `3945ebf`).
 
 ### 0.3 Detailed pre-commit check (do NOT skip)
-- `python -m py_compile himawari_lowram_processor.py himawari_lowram_simple.py
-  himawari_cli.py himawari_tui.py` — must all succeed.
-- `python -m pytest tests/test_flat_budget.py -q` — must be green
-  (10 prior + 4 new = 14 cases).
+Run this three-step gate before **every** commit on `test-4` or `main`:
+
+```powershell
+# 1 — syntax check (catches import-time NameErrors, bad literals)
+python -m py_compile himawari_lowram_processor.py
+python -m py_compile himawari_lowram_simple.py
+python -m py_compile himawari_cli.py
+python -m py_compile himawari_tui.py
+
+# 2 — unit tests (budget coarsening, bilinear edge, TUI logic, Simple GUI creation)
+python -m pytest tests/test_flat_budget.py tests/test_tui_fixes.py tests/test_simple_gui_creation.py -q
+# Must pass 16 + 7 + 3 = 26 tests.
+
+# 3 — entry-point smoke (imports every front-end, instantiates, calls _build_ui,
+#     verifies every self.X_var referenced by _read_config is bound)
+python scripts/smoke_entry_points.py
+# This catches the class of bug where a Tk variable is referenced but never
+# defined — py_compile cannot detect this because it only checks syntax, not
+# runtime attribute existence.
+```
+
+The PowerShell wrapper `scripts\precommit.ps1` runs all three stages and
+exits non-zero on any failure.  Use it from VS Code / terminal:
+
+```powershell
+.\scripts\precommit.ps1
+```
+
+**Never skip the smoke script** (`scripts/smoke_entry_points.py`).  It is the
+only automated check that catches Simple-GUI-style runtime `AttributeError`s
+before they reach users.
+
+Additional manual checks:
 - `git status` — confirm no `out.*` / `cleanup_archive/` / `backups/` /
   `*.pgw` / `*.prj` artefacts left untracked.
 - Re-read every new test and the four engine hunks for swallowed exceptions,
   `assert x == y` float comparisons, `pass`-only branches.
-- Smoke-test the TUI interactively if a terminal is available; otherwise
-  py_compile + visual code review.
 - Confirm `himawari.bat` still launches the GUI/Simple-GUI/CLI/TUI paths
   from a fresh `cmd` (no broken quoting on the OneDrive path).
 

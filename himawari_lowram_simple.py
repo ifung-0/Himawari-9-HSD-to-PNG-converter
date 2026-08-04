@@ -404,9 +404,9 @@ class HimawariSimpleApp(h.HimawariProcessorApp):
             overlay_theme="Custom (keep my colors)",
             map_label_color=self.map_label_color_var.get(),
             night_boundary_color=h.NIGHT_BOUNDARY_COLOR,
-            add_typhoon_tracks=self.typhoon_tracks_var.get(),
-            typhoon_track_color=self.typhoon_color_var.get(),
-            typhoon_data_source=self.typhoon_source_var.get().strip() or h.TYPHOON_DATA_SOURCE,
+            add_typhoon_tracks=False,  # not supported by Simple GUI
+            typhoon_track_color="#ff0000",
+            typhoon_data_source="auto",
         )
         return config
 
@@ -598,19 +598,8 @@ class HimawariSimpleApp(h.HimawariProcessorApp):
             text="Higher = higher resolution (larger, slower).",
         ).grid(row=3, column=3, columnspan=3, sticky="w", padx=4, pady=4)
 
-        # Typhoon tracks + colour chooser (drawn only when track data is found).
-        ttk.Checkbutton(
-            options_frame, text="Typhoon tracks", variable=self.typhoon_tracks_var
-        ).grid(row=4, column=0, padx=4, pady=4, sticky="w")
-        ttk.Label(options_frame, text="Track colour:").grid(row=4, column=1, sticky="w", padx=4, pady=4)
-        ttk.Entry(options_frame, textvariable=self.typhoon_color_var, width=10).grid(
-            row=4, column=2, padx=4, pady=4, sticky="w"
-        )
-        ttk.Button(
-            options_frame,
-            text="Choose...",
-            command=lambda: self._choose_color(self.typhoon_color_var, "Choose typhoon track colour", h.TYPHOON_TRACK_COLOR),
-        ).grid(row=4, column=3, padx=4, pady=4)
+        # Note: typhoon track overlay is not yet supported by the Simple GUI
+        # (ProcessorConfig has no typhoon fields).  The full GUI handles it.
 
         # Flat-map region (kept simple: just the four bound fields + Pick Region).
         # The entries and button are kept as attributes so
