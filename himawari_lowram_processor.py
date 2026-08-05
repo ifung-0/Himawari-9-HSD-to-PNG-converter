@@ -994,42 +994,126 @@ def system_performance_profile() -> SystemPerformanceProfile:
     )
 
 
+# Ordered display names shown in the Performance tab preset chooser.
+PERFORMANCE_PRESETS: tuple[str, ...] = ("Safe", "Balanced", "Best Performance")
+
+
+def _memory_intensive_composite(composite_choice: str | None) -> bool:
+    """True for products that pull multiple bands at different native resolutions.
+
+    Satpy's resolution-compositing path (used by true_color_reproduction) keeps
+    every input band in memory simultaneously, so it uses substantially more
+    peak RAM than a single-band product. Use this to nudge the recommender
+    toward smaller chunks even on a machine with enough free RAM, which
+    reduces the swap risk that bit the 4 GB full-disk run.
+    """
+    if not composite_choice:
+        return False
+    return composite_choice in {
+        "True Color Reproduction Image",
+        "True Color RGB (Enhanced)",
+        "Natural Color RGB",
+        "Day Microphysics RGB",
+        "Night Microphysics RGB",
+        "Dust RGB",
+        "Airmass RGB",
+        "Day Convective Storm RGB",
+        "Day Snow-Fog RGB",
+    }
+
+
 def recommend_performance_settings(
     profile: SystemPerformanceProfile,
     mode: str,
+    *,
+    composite_choice: str | None = None,
+    map_view: str | None = None,
 ) -> PerformanceRecommendation:
+    """Suggest safe / balanced / best-performance settings for a profile.
+
+    When ``composite_choice`` and/or ``map_view`` are supplied, the
+    recommendation is tightened for memory-heavy products (true color)
+    or loosened for cheap products (single band, flat map) so the user
+    gets a suggestion that is *safe for the chosen work*, not just safe
+    in the abstract.
+    """
     normalized = mode.strip().lower().replace("-", "_").replace(" ", "_")
-    if normalized not in {"safe", "best_performance"}:
-        raise ValueError('Performance mode must be "safe" or "best_performance".')
+    if normalized not in {"safe", "balanced", "best_performance"}:
+        raise ValueError(
+            'Performance mode must be "safe", "balanced", or "best_performance".'
+        )
 
     available = profile.available_ram_gb if profile.available_ram_gb is not None else 4.0
     total = profile.total_ram_gb if profile.total_ram_gb is not None else max(available, 4.0)
     cpu_count = max(1, int(profile.cpu_count or 1))
     cpu_busy = profile.cpu_percent is not None and profile.cpu_percent >= 75.0
 
+    is_memory_heavy = _memory_intensive_composite(composite_choice)
+    is_native_full_disk = (normalized_map_view(map_view) if map_view else "native") == "native"
+
     if normalized == "safe":
+        # Safe mode: prioritise not swapping.  Single download worker, single
+        # Dask worker, smallest chunk, and a RAM limit that leaves at least
+        # 2 GiB headroom for the OS and other apps.
         download_workers = 1 if cpu_busy or available < 8 else 2
         dask_workers = 1
-        chunk_size = "16MiB" if available < 8 else "32MiB"
-        ram_limit = max(2.0, min(8.0, available * 0.55, total * 0.5))
-        label = "Safe Mode"
+        if available < 8 or is_memory_heavy:
+            chunk_size = "16MiB"
+        else:
+            chunk_size = "32MiB"
+        ram_limit = max(2.0, min(8.0, available * 0.45, total * 0.5))
+        label = "Safe"
+    elif normalized == "balanced":
+        # Balanced: the default for most machines.  Two download workers
+        # and a 32 MiB chunk are usually the sweet spot; multi-band true
+        # color on a low-RAM machine still gets 16 MiB for safety.
+        download_workers = 1 if cpu_busy or available < 6 else 2
+        dask_workers = 1 if available < 12 else 2 if available >= 16 and not cpu_busy else 1
+        if available < 8 or (is_memory_heavy and available < 16):
+            chunk_size = "16MiB"
+        elif available >= 16 and not is_memory_heavy:
+            chunk_size = "64MiB"
+        else:
+            chunk_size = "32MiB"
+        ram_limit = max(4.0, min(12.0, available * 0.6, total * 0.6))
+        label = "Balanced"
     else:
+        # Best Performance: only kicks in when the machine has clear headroom
+        # (>= 12 GiB available, low CPU contention, >= 6 cores).  Even then,
+        # multi-band true color is capped at 64 MiB to bound the peak swap
+        # risk from Satpy's resolution compositing.
         download_workers = 4 if cpu_count >= 8 and available >= 12 and not cpu_busy else 2
         dask_workers = 2 if cpu_count >= 6 and available >= 12 and not cpu_busy else 1
-        if available >= 24 and cpu_count >= 8 and not cpu_busy:
+        if is_memory_heavy and available < 24:
+            chunk_size = "64MiB"
+        elif available >= 24 and cpu_count >= 8 and not cpu_busy:
             chunk_size = "128MiB"
         elif available >= 12:
             chunk_size = "64MiB"
         else:
             chunk_size = "32MiB"
-        ram_limit = max(4.0, min(16.0, available * 0.7, total * 0.65))
+        ram_limit = max(6.0, min(16.0, available * 0.7, total * 0.65))
         label = "Best Performance"
 
-    summary = (
-        f"{label}: CPU cores {cpu_count}, "
-        f"available RAM {available:.1f} GiB"
-        + (f", CPU load {profile.cpu_percent:.0f}%" if profile.cpu_percent is not None else "")
-    )
+    if is_memory_heavy and is_native_full_disk:
+        summary = (
+            f"{label}: CPU cores {cpu_count}, "
+            f"available RAM {available:.1f} GiB (true color native — "
+            f"chunk kept small to limit peak RAM)"
+        )
+    elif is_memory_heavy:
+        summary = (
+            f"{label}: CPU cores {cpu_count}, "
+            f"available RAM {available:.1f} GiB (true color — "
+            f"chunk kept small to limit peak RAM)"
+        )
+    else:
+        summary = (
+            f"{label}: CPU cores {cpu_count}, "
+            f"available RAM {available:.1f} GiB"
+        )
+    if profile.cpu_percent is not None:
+        summary += f", CPU load {profile.cpu_percent:.0f}%"
     return PerformanceRecommendation(
         mode=normalized,
         download_workers=clamp_download_workers(download_workers),
@@ -1038,6 +1122,51 @@ def recommend_performance_settings(
         ram_limit_gb=round(ram_limit, 1),
         summary=summary,
     )
+
+
+def recommend_performance_settings_for_config(
+    config: ProcessorConfig,
+    profile: SystemPerformanceProfile,
+) -> PerformanceRecommendation:
+    """Recommend settings for a *loaded* config (reads product + map_view)."""
+    return recommend_performance_settings(
+        profile,
+        "balanced",  # default mode for "Detect Now"
+        composite_choice=config.composite_choice,
+        map_view=config.map_view,
+    )
+
+
+def current_settings_differ_from_recommendation(
+    config: ProcessorConfig,
+    recommendation: PerformanceRecommendation,
+) -> bool:
+    """True when the user has hand-tuned away from the recommendation."""
+    return (
+        int(config.download_workers) != int(recommendation.download_workers)
+        or int(config.dask_num_workers) != int(recommendation.dask_num_workers)
+        or str(config.dask_chunk_size) != str(recommendation.dask_chunk_size)
+        or abs(float(config.ram_limit_gb) - float(recommendation.ram_limit_gb)) > 0.05
+    )
+
+
+def system_performance_summary(profile: SystemPerformanceProfile) -> str:
+    """Short human-readable summary for the Performance tab status line."""
+    cpu = profile.cpu_count or 1
+    cpu_part = f"CPU: {cpu} core{'s' if cpu != 1 else ''}"
+    if profile.cpu_percent is not None:
+        cpu_part += f" ({profile.cpu_percent:.0f}% busy)"
+    ram_part = ""
+    if profile.total_ram_gb is not None:
+        if profile.available_ram_gb is not None:
+            ram_part = (
+                f"RAM: {profile.total_ram_gb:.1f} GiB total / "
+                f"{profile.available_ram_gb:.1f} GiB available"
+            )
+        else:
+            ram_part = f"RAM: {profile.total_ram_gb:.1f} GiB total"
+    return " · ".join(part for part in (cpu_part, ram_part) if part) or "System info unavailable"
+
 
 
 def gpu_support_status() -> GpuSupportStatus:
@@ -9603,31 +9732,91 @@ class HimawariProcessorApp:
             textvariable=self.max_safe_png_pixels_var,
             width=12,
         ).grid(row=5, column=0, sticky="ew", padx=(0, 8), pady=(2, 0))
+        # Auto-detect performance row: a preset chooser (Safe / Balanced / Best
+        # Performance) + Apply + Detect Now + Reset.  The label below shows the
+        # recommended values for the *current* product and map view, so the
+        # user always knows what "recommended" means.
+        # Status label var must exist *before* the chooser and buttons, because
+        # the chooser binds _refresh_performance_tab to its selection event and
+        # the Reset button calls _apply_performance_recommendation which calls
+        # _refresh_performance_tab at the end. Both can fire on the same idle
+        # tick that builds the widgets.
+        self.performance_status_var = tk.StringVar(value="")
+        ttk.Label(performance_frame, text="Recommended preset").grid(
+            row=4, column=0, sticky="w", padx=(0, 8), pady=(10, 0)
+        )
+        self.performance_preset_var = tk.StringVar(value=PERFORMANCE_PRESETS[1])
+        self.performance_preset_box = ttk.Combobox(
+            performance_frame,
+            textvariable=self.performance_preset_var,
+            values=PERFORMANCE_PRESETS,
+            state="readonly",
+            width=14,
+        )
+        self.performance_preset_box.grid(row=4, column=1, sticky="ew", pady=(10, 0))
+        self.performance_preset_box.bind(
+            "<<ComboboxSelected>>", lambda _event: self._refresh_performance_tab()
+        )
+        perf_buttons_row = ttk.Frame(performance_frame)
+        perf_buttons_row.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        perf_buttons_row.columnconfigure(0, weight=1)
+        perf_buttons_row.columnconfigure(1, weight=1)
+        perf_buttons_row.columnconfigure(2, weight=1)
         self.safe_perf_button = ttk.Button(
-            performance_frame,
-            text="Safe Mode",
-            command=lambda: self._apply_performance_recommendation("safe"),
+            perf_buttons_row,
+            text="Apply Preset",
+            command=lambda: self._apply_performance_recommendation(
+                self._preset_key(self.performance_preset_var.get())
+            ),
         )
-        self.safe_perf_button.grid(row=4, column=0, sticky="ew", padx=(0, 8), pady=(10, 0))
+        self.safe_perf_button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
         self.best_perf_button = ttk.Button(
-            performance_frame,
-            text="Best Performance",
-            command=lambda: self._apply_performance_recommendation("best_performance"),
+            perf_buttons_row,
+            text="Detect Now",
+            command=self._refresh_performance_tab,
         )
-        self.best_perf_button.grid(row=4, column=1, sticky="ew", pady=(10, 0))
+        self.best_perf_button.grid(row=0, column=1, sticky="ew", padx=4)
+        self.performance_reset_button = ttk.Button(
+            perf_buttons_row,
+            text="Reset to Recommended",
+            command=self._apply_performance_recommendation(
+                # Reset always uses the context-aware "Balanced" preset which
+                # is what "Detect Now" surfaces, so hand-tweaks revert to the
+                # safe-ish middle ground rather than e.g. "Best" on a 4 GB box.
+                "balanced"
+            ),
+        )
+        self.performance_reset_button.grid(row=0, column=2, sticky="ew", padx=(4, 0))
+
+        self.performance_status_label = ttk.Label(
+            performance_frame,
+            textvariable=self.performance_status_var,
+            style="Status.TLabel",
+            wraplength=520,
+            justify="left",
+        )
+        self.performance_status_label.grid(
+            row=6, column=0, columnspan=2, sticky="ew", pady=(4, 0)
+        )
+        # Compatibility attribute: the old "safe_perf_button" / "best_perf_button"
+        # names are referenced by _set_running() (so all three buttons get
+        # disabled while a run is in progress). The new "Detect Now" and "Reset
+        # to Recommended" buttons are not toggle-related and stay enabled.
+        # _set_running already enumerates safe_perf_button / best_perf_button
+        # explicitly, so the old name binding keeps them disabled during runs.
         self.gpu_check = ttk.Checkbutton(
             performance_frame,
             text="Use GPU (Experimental)",
             variable=self.gpu_acceleration_var,
             command=self._toggle_gpu_acceleration,
         )
-        self.gpu_check.grid(row=5, column=0, sticky="w", pady=(10, 0))
+        self.gpu_check.grid(row=7, column=0, sticky="w", pady=(10, 0))
         self.gpu_fix_button = ttk.Button(
             performance_frame,
             text="GPU Fix",
             command=self._open_gpu_environment_fix,
         )
-        self.gpu_fix_button.grid(row=5, column=1, sticky="ew", pady=(10, 0))
+        self.gpu_fix_button.grid(row=7, column=1, sticky="ew", pady=(10, 0))
 
         paths_frame = ttk.LabelFrame(advanced, text="Paths and Resampling", style="Section.TLabelframe")
         paths_frame.grid(row=0, column=1, sticky="nsew", padx=(8, 0), pady=(0, 10))
@@ -10606,9 +10795,71 @@ class HimawariProcessorApp:
         self._write_current_settings()
         self._append_log(f"Applied preset: {name}")
 
+    @staticmethod
+    def _preset_key(display_name: str) -> str:
+        """Map a chooser display name (Safe / Balanced / Best Performance) to the
+        function's internal key (safe / balanced / best_performance)."""
+        normalized = display_name.strip().lower().replace("-", "_").replace(" ", "_")
+        if "safe" in normalized:
+            return "safe"
+        if "best" in normalized:
+            return "best_performance"
+        return "balanced"
+
+    def _refresh_performance_tab(self) -> None:
+        """Detect Now: profile the system + the current config, build a context-
+        aware recommendation, and refresh the status label. Does NOT touch the
+        current settings — the user has to click 'Apply Preset' or
+        'Reset to Recommended' to accept the suggestion. This is the key
+        auto-detection improvement: the recommender now reads the product and
+        map view, so the same machine gets a smaller chunk for true color
+        native than for B13 native.
+        """
+        try:
+            config = self._read_config()
+            profile = system_performance_profile()
+            recommendation = recommend_performance_settings_for_config(config, profile)
+        except Exception as exc:
+            self.performance_status_var.set(f"Could not analyze this machine: {exc}")
+            return
+
+        chosen = self.performance_preset_var.get()
+        try:
+            current = self._read_config()
+            differs = current_settings_differ_from_recommendation(current, recommendation)
+        except Exception:
+            differs = True
+
+        status = (
+            f"System: {system_performance_summary(profile)}\n"
+            f"Recommended for '{current.composite_choice}' on '{current.map_view}': "
+            f"download workers={recommendation.download_workers}, "
+            f"Dask workers={recommendation.dask_num_workers}, "
+            f"chunk={recommendation.dask_chunk_size}, "
+            f"RAM limit={recommendation.ram_limit_gb:g} GiB  "
+            f"(matches preset: {chosen})"
+        )
+        if differs:
+            status += "\nYour current settings differ from the recommendation. Click 'Apply Preset' to update, or 'Reset to Recommended' to discard hand-tweaks."
+        self.performance_status_var.set(status)
+        self._append_log(
+            f"Performance auto-detect ({chosen}): "
+            f"download workers={recommendation.download_workers}, "
+            f"Dask workers={recommendation.dask_num_workers}, "
+            f"chunk={recommendation.dask_chunk_size}, "
+            f"RAM limit={recommendation.ram_limit_gb:g} GiB"
+        )
+
     def _apply_performance_recommendation(self, mode: str) -> None:
         try:
-            recommendation = recommend_performance_settings(system_performance_profile(), mode)
+            config = self._read_config()
+            profile = system_performance_profile()
+            recommendation = recommend_performance_settings(
+                profile,
+                mode,
+                composite_choice=config.composite_choice,
+                map_view=config.map_view,
+            )
         except Exception as exc:
             messagebox.showerror("Performance optimizer failed", str(exc))
             return
@@ -10616,6 +10867,12 @@ class HimawariProcessorApp:
         self.dask_workers_var.set(str(recommendation.dask_num_workers))
         self.chunk_var.set(recommendation.dask_chunk_size)
         self.ram_limit_var.set(str(recommendation.ram_limit_gb))
+        # Sync the chooser to the preset we just applied so the status label
+        # doesn't claim the recommendation matches a different preset.
+        for name in PERFORMANCE_PRESETS:
+            if self._preset_key(name) == mode:
+                self.performance_preset_var.set(name)
+                break
         self._update_setup_status()
         self._write_current_settings()
         self._append_log(
@@ -10625,6 +10882,9 @@ class HimawariProcessorApp:
             f"chunk={recommendation.dask_chunk_size}, "
             f"RAM limit={recommendation.ram_limit_gb:g} GiB"
         )
+        # Refresh the status label so the "differs from recommendation" line
+        # disappears after a successful Apply / Reset.
+        self._refresh_performance_tab()
 
     def _toggle_gpu_acceleration(self) -> None:
         if self.gpu_acceleration_var.get():
