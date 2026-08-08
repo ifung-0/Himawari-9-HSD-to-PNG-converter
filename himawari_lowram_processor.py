@@ -107,7 +107,7 @@ except KeyboardInterrupt:
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-APP_VERSION = "2026.08.04.00"
+APP_VERSION = "2026.08.09.00"
 APP_DISPLAY_NAME = "Himawari-8/9 Low-RAM Processor"
 USER_URL = "https://noaa-himawari9.s3.amazonaws.com/AHI-L1b-FLDK/2024/07/25/0400/HS_H09_20240725_0400_B01_FLDK_R10_S0110.DAT.bz2"
 MODE = "Single Image"  # "Single Image" or "Timelapse"
@@ -3261,7 +3261,7 @@ def soften_repaired_true_color_channels(
 ) -> tuple[xr.DataArray, xr.DataArray, xr.DataArray]:
     repaired = valid_visible_count <= 1
     luma = red * 0.2126 + green * 0.7152 + blue * 0.0722
-    mix = xr.where(repaired, 0.45, 0.0)
+    mix = xr.where(repaired, 0.04, 0.0)
     return (
         xr_clip(red * (1.0 - mix) + luma * mix, 0.0, 1.0),
         xr_clip(green * (1.0 - mix) + luma * mix, 0.0, 1.0),
@@ -3464,10 +3464,10 @@ def create_true_color_reproduction_fallback(
         1.0,
     )
     blue = apply_black_point(scale_reflectance(b01, max_value=100.0, gamma=1.03), black=0.004)
-    red = apply_contrast(xr_clip(red * 1.12 + 0.014, 0.0, 1.0), contrast=1.13, midpoint=0.42)
-    green = apply_contrast(xr_clip(green * 1.07 + 0.010, 0.0, 1.0), contrast=1.10, midpoint=0.42)
-    blue = apply_contrast(xr_clip(blue * 0.88 + 0.002, 0.0, 1.0), contrast=1.04, midpoint=0.42)
-    red, green, blue = apply_saturation(red, green, blue, saturation=1.18)
+    red = apply_contrast(xr_clip(red * 1.05 + 0.005, 0.0, 1.0), contrast=1.06, midpoint=0.42)
+    green = apply_contrast(xr_clip(green * 1.03 + 0.003, 0.0, 1.0), contrast=1.04, midpoint=0.42)
+    blue = apply_contrast(xr_clip(blue * 0.96 + 0.001, 0.0, 1.0), contrast=1.02, midpoint=0.42)
+    red, green, blue = apply_saturation(red, green, blue, saturation=1.06)
     red, green, blue = soften_repaired_true_color_channels(red, green, blue, valid_visible_count)
     return rgb_dataarray(
         red,
@@ -4745,12 +4745,12 @@ def apply_zoom_earth_true_color_enhancement(image, hd: bool = False):
     gamma = 0.86 if hd else 0.92
     gamma_lut = [int(round((value / 255.0) ** gamma * 255.0)) for value in range(256)]
     working = working.point(gamma_lut * 3)
-    # Subtle saturation/contrast: enough to look crisp, not enough to push the
-    # disk off neutral. The old 1.30/1.20 Color push over-saturated everything.
-    working = ImageEnhance.Color(working).enhance(1.10)
-    working = ImageEnhance.Contrast(working).enhance(1.05 if hd else 1.03)
-    working = ImageEnhance.Brightness(working).enhance(1.04 if hd else 1.03)
-    working = ImageEnhance.Sharpness(working).enhance(1.08 if hd else 1.06)
+    # Gentle saturation/contrast: enough to look crisp, not enough to push the
+    # disk off neutral. Reduced from 1.10 to 1.04 to avoid cumulative oversaturation.
+    working = ImageEnhance.Color(working).enhance(1.04)
+    working = ImageEnhance.Contrast(working).enhance(1.02 if hd else 1.02)
+    working = ImageEnhance.Brightness(working).enhance(1.02 if hd else 1.02)
+    working = ImageEnhance.Sharpness(working).enhance(1.04 if hd else 1.03)
     if hd:
         enhanced = np.asarray(working.convert("RGB"), dtype=np.float32)
         luminance = 0.2126 * original_rgb[:, :, 0] + 0.7152 * original_rgb[:, :, 1] + 0.0722 * original_rgb[:, :, 2]
@@ -4912,9 +4912,9 @@ def finish_zoom_earth_true_color_quality(image, hd: bool = False):
 
     alpha = image.getchannel("A") if "A" in image.getbands() else None
     working = image.convert("RGB")
-    working = ImageEnhance.Contrast(working).enhance(1.045 if hd else 1.035)
-    working = ImageEnhance.Color(working).enhance(1.055 if hd else 1.04)
-    working = ImageEnhance.Sharpness(working).enhance(1.14 if hd else 1.10)
+    working = ImageEnhance.Contrast(working).enhance(1.015 if hd else 1.015)
+    working = ImageEnhance.Color(working).enhance(1.02 if hd else 1.02)
+    working = ImageEnhance.Sharpness(working).enhance(1.04 if hd else 1.04)
     # Final highlight roll-off: pull the brightest cloud tops just below pure
     # white so they read as bright clouds with shape instead of blown-out white.
     working = compress_true_color_highlights(working, knee=204.0, ceiling=240.0)
@@ -5402,7 +5402,6 @@ def apply_flat_map_style_to_image(
     # concept only; native output is the raw product with overlays drawn on top.
     is_zoom_true_color = (not native) and config.zoom_earth_style and is_true_color
     if not native:
-        fill_invalid_flat_map_pixels(working, valid_mask)
         if is_true_color:
             # Red/magenta artifact cleanup runs for every true-color flat map, then
             # the tone curve is chosen by mode. Both run before any overlay so green
@@ -5427,6 +5426,11 @@ def apply_flat_map_style_to_image(
                 working = apply_faithful_true_color_enhancement(working)
                 cleanup_true_color_chroma_speckles(working, aggressive=True)
         if is_zoom_true_color:
+            # Fill invalid pixels AFTER enhancement so the shadow lift / gamma /
+            # saturation do not brighten the off-disk fill. The basemap blend
+            # replaces them fully, so the fill only needs to cover the transition
+            # zone where the basemap alpha is between 0 and 1.
+            fill_invalid_flat_map_pixels(working, valid_mask)
             composite_flat_map_basemap(working, area, valid_mask)
     try:
         direct_overlay_to_image(

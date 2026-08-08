@@ -5,7 +5,7 @@ AWS S3, processes them with Satpy, and writes either a single PNG or a GIF/MP4
 timelapse. The pipeline is designed for a conservative 10 GiB memory budget,
 with defaults that favor lower peak RAM over speed.
 
-> **Current build:** `2026.07.04.01` — see [What's New](#whats-new) at the
+> **Current build:** `2026.08.08.00` — see [What's New](#whats-new) at the
 > bottom of this file for the latest changes.
 
 ---
@@ -283,7 +283,7 @@ python check_environment.py --auto
 checkenv.bat
 ```
 
-Expected current version: **`2026.08.04.00`**. If `--version` shows an older
+Expected current version: **`2026.08.08.00`**. If `--version` shows an older
 value, the machine is not running the latest update. If `--plain` reports a
 different Python than the one used to launch the GUI, use `run_gui.bat`,
 `run_cli.bat`, `runcli.bat`, `check_environment.bat`, or `checkenv.bat` so the
@@ -562,10 +562,10 @@ python himawari_cli.py --version
 python check_environment.py --plain
 ```
 
-Current fixed build: **`2026.08.04.00`**. Processing logs should include:
+Current fixed build: **`2026.08.08.00`**. Processing logs should include:
 
 ```
-App version: 2026.08.04.00
+App version: 2026.08.08.00
 ```
 
 This build accepts Himawari-8 and Himawari-9 raw HSD file names and NOAA S3
@@ -660,7 +660,7 @@ executable shown by the checker when installing or launching the app.
 ### Wrong version or old files
 
 **Symptom:** a friend says the fix is installed, but logs do not show
-`App version: 2026.08.04.00`.
+`App version: 2026.08.08.00`.
 
 **Likely cause:** their folder is still on an old commit, or they downloaded a
 ZIP before the latest push.
@@ -1201,6 +1201,21 @@ only Source, Product, Output mode/timing, and three Options (map style, labels,
 coastline/borders), keeps all the bottom helper buttons, and locks everything
 else to safe defaults (standard satellite layer, auto-download on, no metadata
 sidecar, native resampler). See the **Simple Version** section above.
+
+### 2026.08.09.00 — True color reproduction: less gray, less oversaturated
+
+Fixed two major image quality problems with the True Color Reproduction
+flat-map output:
+
+- **Gray washed-out regions eliminated**: `soften_repaired_true_color_channels`
+  was blending 45% toward grayscale for pixels with ≤1 valid visible band,
+  which turned large areas of the disk limb and high latitudes ashy. Reduced
+  to 4% so repaired pixels retain their original colour.
+- **Oversaturation reduced**: the base composite applied stacked contrast
+  (1.13×/1.10×/1.04×) and saturation (1.18×) gains, and the Zoom Earth
+  post-processing added another 1.10× Color + 1.03× Contrast pass, producing
+  a cumulative ~37% saturation boost. All enhancement multipliers have been
+  pulled back so ocean stays a natural deep blue and clouds stay clean white.
 
 ### 2026.06.17.06 — No more red spots, blue top edge, or black corners
 
