@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 from dataclasses import fields
@@ -13,8 +14,58 @@ import himawari_lowram_processor as processor
 PROJECT_DIR = Path(__file__).resolve().parent
 
 
+_VT100_ENABLED = False
+
+
+def _enable_windows_vt100() -> None:
+    global _VT100_ENABLED
+    if _VT100_ENABLED or sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        _VT100_ENABLED = True
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _ansi_enabled() -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    try:
+        if not sys.stdout.isatty():
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    _enable_windows_vt100()
+    return True
+
+
+def _c(text: str, code: str) -> str:
+    if not _ansi_enabled():
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def _progress_bar(current: int, total: int, width: int = 18) -> str:
+    if total <= 0:
+        return ""
+    ratio = max(0.0, min(1.0, float(current) / float(total)))
+    filled = int(round(ratio * width))
+    return "[" + ("#" * filled) + ("-" * max(0, width - filled)) + f"] {int(round(ratio * 100)):3d}%"
+
+
 def yes_no(value: bool) -> str:
     return "yes" if value else "no"
+
+
+def _fmt_bool(value: bool) -> str:
+    return _c("yes", "1;32") if value else _c("no", "2")
 
 
 def parse_bool(value: str) -> bool:
@@ -89,7 +140,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dask-workers", dest="dask_num_workers", type=int, default=None)
     parser.add_argument("--chunk-size", dest="dask_chunk_size", choices=processor.DASK_CHUNK_CHOICES, default=None)
     parser.add_argument("--ram-limit-gb", type=float, default=None)
-    parser.add_argument("--image-format", metavar="png|tif", default=None)
+    parser.add_argument("--image-format", metavar="png|jpg|webp|tif", default=None)
+    parser.add_argument("--image-quality", type=int, default=None, help="JPEG/WebP quality (50-100).")
+    parser.add_argument(
+        "--export-aspect",
+        dest="export_aspect_preset",
+        choices=processor.EXPORT_ASPECT_ORDER,
+        default=None,
+        help="Optional output aspect/resolution crop preset (e.g. 16:9 4K wallpaper, 1:1, 9:16).",
+    )
     parser.add_argument(
         "--output-template",
         default=None,
@@ -161,6 +220,50 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Typhoon track/label color (name, #RRGGBB, or R,G,B).")
     parser.add_argument("--typhoon-source", dest="typhoon_data_source", default=None,
                         help="Typhoon data source: 'auto', a JSON file/folder path, or an http(s) URL.")
+    parser.add_argument("--follow-typhoon", type=parse_bool, default=None,
+                        help="Pan flat-map crop frame-by-frame to follow an active storm during a timelapse.")
+    parser.add_argument("--follow-typhoon-span", dest="follow_typhoon_span_deg", type=float, default=None,
+                        help="Half-span in degrees around the storm eye (2-55).")
+    parser.add_argument("--timestamp-hud", dest="add_timestamp_hud", type=parse_bool, default=None,
+                        help="Burn a translucent scan timestamp + satellite HUD badge into a corner.")
+    parser.add_argument("--hud-tz-offset", dest="hud_tz_offset_hours", type=float, default=None,
+                        help="Optional local timezone offset in hours beside UTC (-14 to +14).")
+    parser.add_argument("--hud-position", choices=processor.HUD_POSITIONS, default=None,
+                        help="Corner for the timestamp HUD badge.")
+    parser.add_argument("--ir-colormap", choices=processor.IR_COLORMAPS, default=None,
+                        help="Apply a meteorological IR LUT (dvorak_bd, rainbow_ir, water_vapor, inferno) to IR single bands.")
+    parser.add_argument("--ir-colorbar", dest="add_ir_colorbar", type=parse_bool, default=None,
+                        help="Draw a -90C..+30C temperature legend when an IR colormap is active.")
+    parser.add_argument("--max-cache-gb", dest="max_temp_cache_gb", type=float, default=None,
+                        help="Auto-prune oldest cached segment files when temp folder exceeds this size in GiB (0 = unlimited).")
+
+    # Convenience studio actions & batch/watch modes
+    parser.add_argument("--region", default=None,
+                        help='Apply a named region preset (e.g. "Australia", "Japan", "Full Disk (native)"). Use --list-regions to view all.')
+    parser.add_argument("--list-regions", action="store_true",
+                        help="List all built-in region presets and exit.")
+    parser.add_argument("--browse-scans", action="store_true",
+                        help="List recent Himawari FLDK scans on NOAA AWS and exit.")
+    parser.add_argument("--center-typhoon", nargs="?", const="", default=None, metavar="NAME",
+                        help="Auto-crop flat-map bounds onto the strongest active typhoon (or match NAME).")
+    parser.add_argument("--cache-status", action="store_true",
+                        help="Display temp segment cache size and file count, then exit.")
+    parser.add_argument("--clear-cache", action="store_true",
+                        help="Delete all cached files from the temp segment folder, then exit.")
+    parser.add_argument("--batch-products", nargs="+", metavar="PRODUCT", default=None,
+                        help="Render multiple products sequentially while sharing downloaded temp segments.")
+    parser.add_argument("--batch-regions", nargs="+", metavar="REGION", default=None,
+                        help="Optional list of region presets paired with --batch-products.")
+    parser.add_argument("--watch", action="store_true",
+                        help="Live auto-poll NOAA AWS for new 10-minute scans and render automatically.")
+    parser.add_argument("--watch-interval", type=int, default=600,
+                        help="Seconds between NOAA AWS polls in --watch mode (minimum 30).")
+    parser.add_argument("--watch-wallpaper", action="store_true",
+                        help="Update desktop wallpaper automatically on each new scan in --watch mode.")
+    parser.add_argument("--watch-rolling", action="store_true",
+                        help="Maintain a rolling timelapse animation across recent frames in --watch mode.")
+    parser.add_argument("--watch-max-polls", type=int, default=0,
+                        help="Stop --watch mode after N polls (0 = run until Ctrl+C).")
     return parser
 
 
@@ -210,6 +313,23 @@ def config_from_args(args: argparse.Namespace) -> processor.ProcessorConfig:
         value = getattr(args, name, None)
         if value is not None:
             values[name] = value
+
+    region = getattr(args, "region", None)
+    if region:
+        if region == processor.AREA_PRESET_FULL_DISK:
+            values["map_view"] = "native"
+            values["zoom_earth_style"] = False
+        elif region in processor.AREA_PRESETS:
+            min_lat, max_lat, min_lon, max_lon = processor.AREA_PRESETS[region]
+            values.setdefault("map_view", "flat")
+            values["map_view"] = "flat"
+            values["flat_min_lat"] = float(min_lat)
+            values["flat_max_lat"] = float(max_lat)
+            values["flat_min_lon"] = float(min_lon)
+            values["flat_max_lon"] = float(max_lon)
+        else:
+            known = ", ".join([processor.AREA_PRESET_FULL_DISK, *sorted(processor.AREA_PRESETS)])
+            raise argparse.ArgumentTypeError(f"Unknown region preset {region!r}. Available: {known}")
     # The friendly quality level drives the flat-map resolution (and wins over an
     # explicit --flat-resolution-deg). Higher quality == finer degrees-per-pixel.
     quality = getattr(args, "output_quality", None)
@@ -267,60 +387,68 @@ def config_from_args(args: argparse.Namespace) -> processor.ProcessorConfig:
 
 def print_config(config: processor.ProcessorConfig) -> None:
     print()
-    print("Current settings")
-    print("----------------")
-    print(f"URL:                {config.user_url}")
-    print(f"Mode:               {config.mode}")
-    print(f"Composite/Band:     {config.composite_choice}")
-    print(f"Hours back:         {config.hours_back}")
-    print(f"Interval minutes:   {config.interval_minutes}")
-    print(f"FPS:                {config.fps}")
-    print(f"Image format:       {config.image_format}")
-    print(f"Timelapse format:   {config.timelapse_format}")
-    print(f"Resampler:          {config.resampler}")
-    print(f"Map view:           {config.map_view}")
+    title = "Current settings"
+    print(_c(title, "1;36"))
+    print(_c("-" * 64, "36"))
+    print(_c("  Source & Product", "1;35"))
+    print(f"    URL:                {config.user_url}")
+    print(f"    Mode:               {_c(config.mode, '1')}")
+    print(f"    Composite/Band:     {_c(config.composite_choice, '33')}")
+    print(f"    Hours back:         {config.hours_back}")
+    print(f"    Interval minutes:   {config.interval_minutes}")
+    print(f"    FPS:                {config.fps}")
+    print(f"    Image format:       {config.image_format} (quality {config.image_quality})")
+    print(f"    Export aspect:      {config.export_aspect_preset}")
+    print(f"    Timelapse format:   {config.timelapse_format}")
+    print(f"    Resampler:          {config.resampler}")
+    print(_c("  Map & Overlays", "1;35"))
+    print(f"    Map view:           {_c(config.map_view, '36')}")
     if processor.is_flat_map(config):
         print(
-            "Flat bounds:        "
+            "    Flat bounds:        "
             f"Web Mercator, lat {config.flat_min_lat:g}..{config.flat_max_lat:g}, "
             f"lon {config.flat_min_lon:g}..{config.flat_max_lon:g}, "
             f"{config.flat_resolution_deg:g} deg/px at equator"
         )
         print(
-            f"Output quality:     {processor.output_quality_for_resolution(config.flat_resolution_deg)}"
+            f"    Output quality:     {processor.output_quality_for_resolution(config.flat_resolution_deg)}"
         )
-        print(f"Flat interpolation: {config.flat_map_interpolation}")
+        print(f"    Flat interpolation: {config.flat_map_interpolation}")
         budget = processor.flat_map_pixel_budget(config)
         if int(getattr(config, "max_flat_map_pixels", 0) or 0) > 0:
-            print(f"Max flat pixels:    {config.max_flat_map_pixels:,} (explicit)")
+            print(f"    Max flat pixels:    {config.max_flat_map_pixels:,} (explicit)")
         else:
             print(
-                f"Max flat pixels:    {budget:,} (auto, RAM tier "
+                f"    Max flat pixels:    {budget:,} (auto, RAM tier "
                 f"{float(config.ram_limit_gb):g} GiB)"
             )
-
-    print(f"Auto-download:      {yes_no(config.auto_download)}")
-    print(f"GPU acceleration:   {yes_no(config.gpu_acceleration)}")
-    print(f"Night fallback:     {yes_no(config.use_night_fallback)}")
-    print(f"Night mode:         {config.night_fallback_mode}")
-    print(f"Delete frames:      {yes_no(config.delete_timelapse_frames)}")
-    print(f"Quality fallback:   {yes_no(config.allow_quality_fallback)}")
-    print(f"Border lines:       {yes_no(config.add_border_lines)}")
-    print(f"Border color/width: {config.border_line_color} / {config.border_line_width}")
-    print(f"Map labels:         {yes_no(config.add_map_labels)}")
-    print(f"Map label size:     {config.map_label_size}")
-    print(f"Night boundary:     {yes_no(config.add_night_boundary)}")
-    print(f"Crosshair:          {yes_no(config.add_crosshair)}")
-    print(f"Crosshair style:    {config.crosshair_type} / {config.crosshair_color}")
-    print(f"Zoom Earth style:   {yes_no(config.zoom_earth_style)}")
-    print(f"Typhoon tracks:     {yes_no(config.add_typhoon_tracks)}")
-    print(f"Typhoon color/src:  {config.typhoon_track_color} / {config.typhoon_data_source}")
-    print(f"Download workers:   {config.download_workers}")
-    print(f"Dask workers:       {config.dask_num_workers}")
-    print(f"Dask chunk size:    {config.dask_chunk_size}")
-    print(f"RAM limit GiB:      {config.ram_limit_gb}")
-    print(f"Output folder:      {processor.OUTPUT_DIR}")
-    print(f"Temp folder:        {processor.TEMP_DIR}")
+    print(f"    Zoom Earth style:   {_fmt_bool(config.zoom_earth_style)}")
+    print(f"    Border lines:       {_fmt_bool(config.add_border_lines)}")
+    print(f"    Border color/width: {config.border_line_color} / {config.border_line_width}")
+    print(f"    Map labels:         {_fmt_bool(config.add_map_labels)}")
+    print(f"    Map label size:     {config.map_label_size}")
+    print(f"    Night boundary:     {_fmt_bool(config.add_night_boundary)}")
+    print(f"    Crosshair:          {_fmt_bool(config.add_crosshair)}")
+    print(f"    Crosshair style:    {config.crosshair_type} / {config.crosshair_color}")
+    print(f"    Typhoon tracks:     {_fmt_bool(config.add_typhoon_tracks)}")
+    print(f"    Typhoon color/src:  {config.typhoon_track_color} / {config.typhoon_data_source}")
+    print(f"    Follow typhoon:     {_fmt_bool(config.follow_typhoon)} (span {config.follow_typhoon_span_deg:g} deg)")
+    print(f"    IR colormap:        {config.ir_colormap} (colorbar: {yes_no(config.add_ir_colorbar)})")
+    print(f"    Timestamp HUD:      {_fmt_bool(config.add_timestamp_hud)} ({config.hud_position}, UTC{config.hud_tz_offset_hours:+g})")
+    print(_c("  Processing & Paths", "1;35"))
+    print(f"    Auto-download:      {_fmt_bool(config.auto_download)}")
+    print(f"    GPU acceleration:   {_fmt_bool(config.gpu_acceleration)}")
+    print(f"    Night fallback:     {_fmt_bool(config.use_night_fallback)}")
+    print(f"    Night mode:         {config.night_fallback_mode}")
+    print(f"    Delete frames:      {_fmt_bool(config.delete_timelapse_frames)}")
+    print(f"    Quality fallback:   {_fmt_bool(config.allow_quality_fallback)}")
+    print(f"    Download workers:   {config.download_workers}")
+    print(f"    Dask workers:       {config.dask_num_workers}")
+    print(f"    Dask chunk size:    {config.dask_chunk_size}")
+    print(f"    RAM limit GiB:      {config.ram_limit_gb}")
+    print(f"    Output folder:      {processor.OUTPUT_DIR}")
+    print(f"    Temp folder:        {processor.TEMP_DIR} (max cache: {config.max_temp_cache_gb:g} GiB)")
+    print(_c("-" * 64, "36"))
 
 
 def prompt_text(label: str, current: str) -> str:
@@ -396,7 +524,7 @@ def edit_basic_settings(config: processor.ProcessorConfig) -> processor.Processo
     values["user_url"] = prompt_text("Himawari URL", config.user_url)
     values["mode"] = prompt_choice("Output mode", config.mode, ("Single Image", "Timelapse"))
     values["composite_choice"] = prompt_choice("Composite / band", config.composite_choice, sorted(processor.COMPOSITE_BANDS))
-    values["image_format"] = prompt_choice("Image format", config.image_format, ("png", "tif"))
+    values["image_format"] = prompt_choice("Image format", config.image_format, processor.SUPPORTED_RASTER_FORMATS)
     if values["mode"] == "Timelapse":
         values["hours_back"] = prompt_int("Hours back", config.hours_back, 1, 240)
         values["interval_minutes"] = prompt_int("Interval minutes", config.interval_minutes, 1, 240)
@@ -430,7 +558,12 @@ def edit_advanced_settings(config: processor.ProcessorConfig) -> processor.Proce
         values["flat_max_lon"] = prompt_float("Flat max longitude", config.flat_max_lon, -360.0)
         # Friendly quality choice fills the resolution; "Custom" asks for deg/px.
         current_quality = processor.output_quality_for_resolution(config.flat_resolution_deg)
-        quality_choices = (processor.CUSTOM_QUALITY_LABEL, *processor.output_quality_names())
+        # output_quality_names() already includes "Custom"; list it first without
+        # duplicating it.
+        quality_choices = (
+            processor.CUSTOM_QUALITY_LABEL,
+            *[n for n in processor.output_quality_names() if n != processor.CUSTOM_QUALITY_LABEL],
+        )
         chosen_quality = prompt_choice(
             "Output quality (higher = higher resolution)",
             current_quality,
@@ -494,14 +627,15 @@ def run_processor(config: processor.ProcessorConfig) -> list[Path]:
     def progress(message: str, current: int | None, total: int | None) -> None:
         eta_text = eta_estimator.update(message, current, total)
         if current is not None and total:
+            bar = _progress_bar(current, total)
             suffix = f" ({eta_text})" if eta_text else ""
-            print(f"[{current}/{total}] {message}{suffix}")
+            print(f"{_c(bar, '36')} [{current}/{total}] {message}{suffix}")
         else:
             print(message)
 
     outputs = processor.run(config, progress=progress)
     print()
-    print("Finished.")
+    print(_c("Finished.", "1;32"))
     for output in outputs:
         print(f"  {output}")
     return outputs
@@ -515,8 +649,9 @@ def run_true_color_styles(config: processor.ProcessorConfig) -> list[Path]:
     def progress(message: str, current: int | None, total: int | None) -> None:
         eta_text = eta_estimator.update(message, current, total)
         if current is not None and total:
+            bar = _progress_bar(current, total)
             suffix = f" ({eta_text})" if eta_text else ""
-            print(f"[{current}/{total}] {message}{suffix}")
+            print(f"{_c(bar, '36')} [{current}/{total}] {message}{suffix}")
         else:
             print(message)
 
@@ -527,7 +662,7 @@ def run_true_color_styles(config: processor.ProcessorConfig) -> list[Path]:
     )
     outputs = processor.run_true_color_style_set(config, progress=progress)
     print()
-    print("Finished. Outputs:")
+    print(_c("Finished. Outputs:", "1;32"))
     for output in outputs:
         print(f"  {output}")
     return outputs
@@ -535,18 +670,37 @@ def run_true_color_styles(config: processor.ProcessorConfig) -> list[Path]:
 
 def interactive_menu(config: processor.ProcessorConfig) -> int:
     while True:
+        banner = f"{processor.app_version_label()} CLI"
+        view_desc = (
+            f"flat ({processor.output_quality_for_resolution(config.flat_resolution_deg)})"
+            if processor.is_flat_map(config)
+            else "native disk"
+        )
         print()
-        print(f"{processor.app_version_label()} CLI")
-        print("--------------------------------")
-        print("1. Review current settings")
-        print("2. Edit basic settings")
-        print("3. Edit advanced settings")
-        print("4. Check environment")
-        print("5. Run processor")
-        print("6. Render 3 true color styles (native / flat / Zoom Earth)")
-        print("7. Update program (from GitHub main branch)")
-        print("8. Exit")
-        choice = input("Choose an option: ").strip()
+        print(_c("=" * 64, "36"))
+        print(_c(f"  {banner}", "1;36"))
+        print(
+            _c(
+                f"  {config.composite_choice} | {config.mode} | {view_desc} | RAM {config.ram_limit_gb:g} GiB",
+                "2",
+            )
+        )
+        print(_c("=" * 64, "36"))
+        print(f"  {_c('1.', '1;36')} Review current settings")
+        print(f"  {_c('2.', '1;36')} Edit basic settings")
+        print(f"  {_c('3.', '1;36')} Edit advanced settings")
+        print(f"  {_c('4.', '1;36')} Check environment")
+        print(f"  {_c('5.', '1;32')} Run processor")
+        print(f"  {_c('6.', '1;33')} Render 3 true color styles (native / flat / Zoom Earth)")
+        print(f"  {_c('7.', '1;36')} Update program (from GitHub main branch)")
+        print(f"  {_c('8.', '2')} Exit  (or q)")
+        print(_c("  Tools: [b] Browse AWS scans  [p] Region preset  [t] Center storm  [c] Clear cache", "2"))
+        print(_c("-" * 64, "2"))
+        try:
+            choice = input("Choose an option: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
         if choice == "1":
             print_config(config)
         elif choice == "2":
@@ -556,20 +710,83 @@ def interactive_menu(config: processor.ProcessorConfig) -> int:
         elif choice == "4":
             code = run_environment_check()
             if code != 0:
-                print(f"Environment check exited with code {code}.")
+                print(_c(f"Environment check exited with code {code}.", "33"))
         elif choice == "5":
             print_config(config)
-            confirm = input("Run with these settings? [y/N]: ").strip().lower()
+            try:
+                confirm = input("Run with these settings? [y/N]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                continue
             if confirm in {"y", "yes"}:
-                run_processor(config)
+                try:
+                    run_processor(config)
+                except Exception as exc:  # noqa: BLE001 - keep the menu alive
+                    print(_c(f"Run failed: {exc}", "1;31"))
         elif choice == "6":
-            run_true_color_styles(config)
+            try:
+                confirm = input(
+                    "Render all 3 true color styles now? This can take a while. [y/N]: "
+                ).strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                continue
+            if confirm in {"y", "yes"}:
+                try:
+                    run_true_color_styles(config)
+                except Exception as exc:  # noqa: BLE001 - keep the menu alive
+                    print(_c(f"Render failed: {exc}", "1;31"))
         elif choice == "7":
             run_self_update()
-        elif choice == "8":
+        elif choice == "b":
+            try:
+                sat_id = processor.sat_id_from_himawari_source(config.user_url)
+                choices = processor.find_recent_fldk_scan_choices(sat_id=sat_id, limit=16)
+                if not choices:
+                    print("No recent FLDK scans found.")
+                else:
+                    labels = [c.label for c in choices]
+                    picked = prompt_choice(f"Recent {sat_id} scans", labels[0], labels)
+                    match = next((c for c in choices if c.label == picked), None)
+                    if match is not None:
+                        config = processor.replace(config, user_url=match.url)
+                        print(_c(f"Selected scan {match.timestamp}.", "1;32"))
+            except Exception as exc:  # noqa: BLE001
+                print(_c(f"Scan lookup failed: {exc}", "1;31"))
+        elif choice == "p":
+            names = [processor.AREA_PRESET_FULL_DISK, *list(processor.AREA_PRESETS.keys())]
+            picked = prompt_choice("Region preset", processor.AREA_PRESET_FULL_DISK, names)
+            if picked == processor.AREA_PRESET_FULL_DISK:
+                config = processor.replace(config, map_view="native", zoom_earth_style=False)
+            elif picked in processor.AREA_PRESETS:
+                min_lat, max_lat, min_lon, max_lon = processor.AREA_PRESETS[picked]
+                config = processor.replace(
+                    config,
+                    map_view="flat",
+                    flat_min_lat=float(min_lat),
+                    flat_max_lat=float(max_lat),
+                    flat_min_lon=float(min_lon),
+                    flat_max_lon=float(max_lon),
+                )
+            print(_c(f"Applied region preset: {picked}", "1;32"))
+        elif choice == "t":
+            try:
+                config, summary = processor.center_config_on_active_typhoon(config)
+                print(_c(summary, "1;32"))
+            except Exception as exc:  # noqa: BLE001
+                print(_c(f"Center on storm failed: {exc}", "33"))
+        elif choice == "c":
+            stats = processor.inspect_temp_cache()
+            print(f"Temp cache: {stats.format_summary()}")
+            if stats.file_count > 0:
+                confirm = input("Clear all cached segment files? [y/N]: ").strip().lower()
+                if confirm in {"y", "yes"}:
+                    removed, freed = processor.clear_temp_cache()
+                    print(_c(f"Cleared {removed:,} file(s) ({freed / (1024**2):.1f} MiB freed).", "1;32"))
+        elif choice in {"8", "0", "q", "quit", "exit"}:
             return 0
         else:
-            print("Choose a number from 1 to 8.")
+            print(_c("Choose a number from 1 to 8.", "33"))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -583,14 +800,90 @@ def main(argv: list[str] | None = None) -> int:
     if args.update:
         return run_self_update()
 
+    if getattr(args, "list_regions", False):
+        print(f"  {processor.AREA_PRESET_FULL_DISK}")
+        for name, (min_lat, max_lat, min_lon, max_lon) in processor.AREA_PRESETS.items():
+            print(f"  {name:<26}  lat {min_lat:g}..{max_lat:g}, lon {min_lon:g}..{max_lon:g}")
+        return 0
+
     set_output_dir(args.output_dir)
     set_temp_dir(args.temp_dir)
+
+    if getattr(args, "cache_status", False):
+        print(processor.inspect_temp_cache().format_summary())
+        return 0
+
+    if getattr(args, "clear_cache", False):
+        removed, freed = processor.clear_temp_cache()
+        print(f"Cleared {removed:,} cached file(s) ({freed / (1024**2):.1f} MiB freed).")
+        return 0
+
     config = config_from_args(args)
+
+    if getattr(args, "browse_scans", False):
+        sat_id = processor.sat_id_from_himawari_source(config.user_url)
+        choices = processor.find_recent_fldk_scan_choices(sat_id=sat_id, limit=20)
+        for idx, c in enumerate(choices, start=1):
+            print(f"  {idx:2d}. {c.label}  |  {c.url}")
+        return 0
+
+    if getattr(args, "center_typhoon", None) is not None:
+        config, summary = processor.center_config_on_active_typhoon(
+            config, storm_query=str(args.center_typhoon or "")
+        )
+        print(_c(summary, "1;32"))
 
     if args.check_env:
         code = run_environment_check()
         if code != 0 and not args.run and not args.menu:
             return code
+
+    if getattr(args, "batch_products", None):
+        jobs = processor.himawari_batch.build_product_batch_jobs(
+            list(args.batch_products),
+            regions=list(args.batch_regions) if getattr(args, "batch_regions", None) else None,
+            area_presets=processor.AREA_PRESETS,
+        )
+        eta_estimator = processor.ProgressEtaEstimator()
+
+        def batch_progress(message: str, current: int | None, total: int | None) -> None:
+            eta_text = eta_estimator.update(message, current, total)
+            if current is not None and total:
+                bar = _progress_bar(current, total)
+                suffix = f" ({eta_text})" if eta_text else ""
+                print(f"{_c(bar, '36')} [{current}/{total}] {message}{suffix}")
+            else:
+                print(message)
+
+        res = processor.run_batch_render(config, jobs, progress=batch_progress)
+        print()
+        print(_c(f"Batch complete: {len(res.outputs)} output(s), {len(res.errors)} error(s).", "1;32" if res.ok else "33"))
+        for out in res.outputs:
+            print(f"  {out}")
+        for lbl, err in res.errors:
+            print(_c(f"  [ERROR] {lbl}: {err}", "1;31"))
+        return 0 if res.ok else 1
+
+    if getattr(args, "watch", False):
+        opts = processor.himawari_watch.WatchOptions(
+            poll_interval_seconds=max(30, int(args.watch_interval)),
+            max_iterations=max(0, int(args.watch_max_polls)),
+            set_wallpaper=bool(args.watch_wallpaper),
+            rolling_timelapse=bool(args.watch_rolling),
+            sat_id=processor.sat_id_from_himawari_source(config.user_url),
+        )
+        print(_c(f"Starting Live Watch (poll every {opts.poll_interval_seconds}s). Press Ctrl+C to stop.", "1;36"))
+        try:
+            outs = processor.run_watch_mode(
+                config,
+                options=opts,
+                progress=lambda msg, cur, tot: print(f"  {msg}"),
+            )
+            print(_c(f"Live Watch ended ({len(outs)} scan(s) rendered).", "1;32"))
+            return 0
+        except KeyboardInterrupt:
+            print("\nLive Watch stopped.")
+            return 0
 
     if args.true_color_set:
         run_true_color_styles(config)

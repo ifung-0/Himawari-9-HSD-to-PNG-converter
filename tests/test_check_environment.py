@@ -1328,8 +1328,8 @@ class EnvironmentCheckTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIn("not a folder", result.detail)
 
-    @mock.patch("check_environment.tempfile.NamedTemporaryFile", side_effect=PermissionError("denied"))
-    def test_check_writable_folder_target_reports_permission_error(self, _mock_tempfile):
+    @mock.patch("builtins.open", side_effect=PermissionError("denied"))
+    def test_check_writable_folder_target_reports_permission_error(self, _mock_open):
         with TemporaryDirectory() as tmp_dir:
             result = env.check_writable_folder_target("default temp folder", Path(tmp_dir))
 

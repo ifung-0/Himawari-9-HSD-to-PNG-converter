@@ -74,10 +74,32 @@ class TestConfigFieldNames(unittest.TestCase):
             "flat_min_lon",
             "flat_max_lon",
             "flat_resolution_deg",
+            "output_quality",
+            "max_flat_map_pixels",
+            "flat_map_interpolation",
             "ram_limit_gb",
             "dask_chunk_size",
             "dask_num_workers",
             "max_safe_png_pixels",
+            "segment_aware_downloads",
+            "write_metadata_sidecar",
+            "overlay_theme",
+            "map_label_color",
+            "night_boundary_color",
+            "layer_style_presets",
+            "add_typhoon_tracks",
+            "typhoon_track_color",
+            "typhoon_data_source",
+            "add_timestamp_hud",
+            "hud_tz_offset_hours",
+            "hud_position",
+            "ir_colormap",
+            "add_ir_colorbar",
+            "image_quality",
+            "export_aspect_preset",
+            "follow_typhoon",
+            "follow_typhoon_span_deg",
+            "max_temp_cache_gb",
         }
         self.assertEqual(names, expected)
 
@@ -133,7 +155,6 @@ class TestBuildParser(unittest.TestCase):
             "user_url",
             "mode",
             "composite_choice",
-            "satellite_layer_mode",
             "hours_back",
             "interval_minutes",
             "fps",
@@ -152,6 +173,9 @@ class TestBuildParser(unittest.TestCase):
             "flat_min_lon",
             "flat_max_lon",
             "flat_resolution_deg",
+            "flat_map_interpolation",
+            "max_flat_map_pixels",
+            "output_quality",
             "auto_download",
             "gpu_acceleration",
             "use_night_fallback",
@@ -165,8 +189,23 @@ class TestBuildParser(unittest.TestCase):
             "add_night_boundary",
             "add_crosshair",
             "zoom_earth_style",
+            "add_typhoon_tracks",
+            "typhoon_track_color",
+            "typhoon_data_source",
+            "add_timestamp_hud",
+            "hud_tz_offset_hours",
+            "hud_position",
+            "ir_colormap",
+            "add_ir_colorbar",
+            "image_quality",
+            "export_aspect_preset",
+            "follow_typhoon",
+            "follow_typhoon_span_deg",
+            "max_temp_cache_gb",
         }
         self.assertTrue(expected.issubset(actions))
+        # The live/HD satellite layers were removed: no --satellite-layer flag.
+        self.assertNotIn("satellite_layer_mode", actions)
 
     def test_parser_defaults_are_none(self):
         parser = cli.build_parser()
@@ -175,7 +214,6 @@ class TestBuildParser(unittest.TestCase):
         self.assertIsNone(args.user_url)
         self.assertIsNone(args.mode)
         self.assertIsNone(args.composite_choice)
-        self.assertIsNone(args.satellite_layer_mode)
         self.assertIsNone(args.hours_back)
         self.assertIsNone(args.interval_minutes)
         self.assertIsNone(args.fps)
@@ -233,10 +271,12 @@ class TestBuildParser(unittest.TestCase):
         args = parser.parse_args(["--chunk-size", "16MiB"])
         self.assertEqual(args.dask_chunk_size, "16MiB")
 
-    def test_parser_parses_satellite_layer(self):
+    def test_parser_rejects_removed_satellite_layer_flag(self):
+        # The live/HD satellite layers were removed; --satellite-layer no longer
+        # exists and the standard layer is always used.
         parser = cli.build_parser()
-        args = parser.parse_args(["--satellite-layer", "hd"])
-        self.assertEqual(args.satellite_layer_mode, "hd")
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["--satellite-layer", "hd"])
 
     def test_parser_rejects_invalid_chunk_size(self):
         parser = cli.build_parser()
@@ -288,7 +328,6 @@ class TestConfigFromArgs(unittest.TestCase):
             "--url", "http://example.com/test.dat",
             "--mode", "Timelapse",
             "--composite", "True Color Reproduction Image",
-            "--satellite-layer", "standard",
             "--hours-back", "6",
             "--interval-minutes", "30",
             "--fps", "10",
@@ -354,9 +393,11 @@ class TestConfigFromArgs(unittest.TestCase):
         self.assertEqual(config.dask_chunk_size, "128MiB")
         self.assertEqual(config.dask_num_workers, 2)
 
-    def test_satellite_layer_hd_applies_flat_true_color_defaults(self):
+    def test_standard_layer_preserves_user_projection_and_overlays(self):
+        # Only the standard satellite layer remains, and it never forces a
+        # flat/Zoom Earth look: the user's Map View / Region / overlay choices
+        # are preserved exactly (the old live/hd layers used to override them).
         namespace = cli.build_parser().parse_args([
-            "--satellite-layer", "hd",
             "--composite", "B13 (Infrared Window)",
             "--map-view", "native",
             "--zoom-earth-style", "no",
@@ -370,18 +411,25 @@ class TestConfigFromArgs(unittest.TestCase):
 
         config = cli.config_from_args(namespace)
 
-        self.assertEqual(config.satellite_layer_mode, "hd")
-        self.assertEqual(config.composite_choice, "True Color Reproduction Image")
-        self.assertEqual(config.map_view, "flat")
-        self.assertTrue(config.zoom_earth_style)
-        self.assertTrue(config.use_night_fallback)
-        self.assertEqual(config.night_fallback_mode, "hybrid")
-        self.assertTrue(config.add_border_lines)
-        self.assertTrue(config.add_map_labels)
+        self.assertEqual(config.satellite_layer_mode, "standard")
+        self.assertEqual(config.composite_choice, "B13 (Infrared Window)")
+        self.assertEqual(config.map_view, "native")
+        self.assertFalse(config.zoom_earth_style)
+        self.assertFalse(config.use_night_fallback)
+        self.assertFalse(config.add_map_labels)
         self.assertEqual(config.map_label_size, 24)
-        self.assertFalse(config.add_crosshair)
-        self.assertEqual(config.border_line_color, "#00ff00")
-        self.assertEqual(config.border_line_width, 1.0)
+        self.assertTrue(config.add_crosshair)
+        self.assertEqual(config.border_line_color, "green")
+        self.assertEqual(config.border_line_width, 2.5)
+
+    def test_legacy_satellite_layer_value_collapses_to_standard(self):
+        # A persisted config/preset that still says "hd" must load and be treated
+        # as standard rather than erroring or forcing a flat/Zoom Earth look.
+        config = h.replace(h.default_config(), satellite_layer_mode="hd", map_view="native")
+        resolved = h.layer_defaults_config(config)
+        self.assertEqual(resolved.satellite_layer_mode, "standard")
+        self.assertEqual(resolved.map_view, "native")
+        self.assertFalse(h.is_enhanced_satellite_layer(resolved))
 
     @mock.patch("himawari_cli.processor.validate_configuration")
     def test_raises_on_invalid_config(self, mock_validate):
@@ -413,7 +461,6 @@ class TestPrintConfig(unittest.TestCase):
         self.assertIn("URL:", output)
         self.assertIn("Mode:", output)
         self.assertIn("Composite/Band:", output)
-        self.assertIn("Satellite layer:", output)
         self.assertIn("Hours back:", output)
         self.assertIn("Interval minutes:", output)
         self.assertIn("FPS:", output)
@@ -434,6 +481,8 @@ class TestPrintConfig(unittest.TestCase):
         self.assertIn("Night boundary:", output)
         self.assertIn("Crosshair:", output)
         self.assertIn("Zoom Earth style:", output)
+        self.assertIn("Typhoon tracks:", output)
+        self.assertIn("Typhoon color/src:", output)
         self.assertIn("Download workers:", output)
         self.assertIn("Dask workers:", output)
         self.assertIn("Dask chunk size:", output)
@@ -581,7 +630,6 @@ class TestEditBasicSettings(unittest.TestCase):
     @mock.patch("himawari_cli.prompt_choice", side_effect=[
         "Single Image",
         "B13 (Infrared Window)",
-        "standard",
         "png",
         "hybrid",
     ])
@@ -598,7 +646,6 @@ class TestEditBasicSettings(unittest.TestCase):
     @mock.patch("himawari_cli.prompt_choice", side_effect=[
         "Timelapse",
         "True Color Reproduction Image",
-        "standard",
         "png",
         "gif",
         "hybrid",
@@ -628,6 +675,8 @@ class TestEditAdvancedSettings(unittest.TestCase):
         "{scan_time}_{area}_{product}",
         "#00ff00",
         "#ff0077",
+        "#ff3b3b",
+        "auto",
         "/tmp/out",
         "/tmp/temp",
     ])
@@ -700,7 +749,7 @@ class TestRunProcessor(unittest.TestCase):
 
 
 class TestInteractiveMenu(unittest.TestCase):
-    @mock.patch("builtins.input", side_effect=["1", "6"])
+    @mock.patch("builtins.input", side_effect=["1", "8"])
     def test_review_settings_then_exit(self, mock_input):
         config = h.default_config()
         captured = io.StringIO()
@@ -710,7 +759,7 @@ class TestInteractiveMenu(unittest.TestCase):
         output = captured.getvalue()
         self.assertIn("Current settings", output)
 
-    @mock.patch("builtins.input", side_effect=["2", "6"])
+    @mock.patch("builtins.input", side_effect=["2", "8"])
     @mock.patch("himawari_cli.edit_basic_settings")
     def test_edit_basic_settings_then_exit(self, mock_edit, mock_input):
         config = h.default_config()
@@ -719,7 +768,7 @@ class TestInteractiveMenu(unittest.TestCase):
         self.assertEqual(result, 0)
         mock_edit.assert_called_once()
 
-    @mock.patch("builtins.input", side_effect=["3", "6"])
+    @mock.patch("builtins.input", side_effect=["3", "8"])
     @mock.patch("himawari_cli.edit_advanced_settings")
     def test_edit_advanced_settings_then_exit(self, mock_edit, mock_input):
         config = h.default_config()
@@ -728,7 +777,7 @@ class TestInteractiveMenu(unittest.TestCase):
         self.assertEqual(result, 0)
         mock_edit.assert_called_once()
 
-    @mock.patch("builtins.input", side_effect=["4", "6"])
+    @mock.patch("builtins.input", side_effect=["4", "8"])
     @mock.patch("himawari_cli.run_environment_check", return_value=0)
     def test_check_environment_then_exit(self, mock_check, mock_input):
         config = h.default_config()
@@ -736,7 +785,7 @@ class TestInteractiveMenu(unittest.TestCase):
         self.assertEqual(result, 0)
         mock_check.assert_called_once()
 
-    @mock.patch("builtins.input", side_effect=["4", "6"])
+    @mock.patch("builtins.input", side_effect=["4", "8"])
     @mock.patch("himawari_cli.run_environment_check", return_value=1)
     def test_check_environment_failure_prints_message(self, mock_check, mock_input):
         config = h.default_config()
@@ -747,7 +796,7 @@ class TestInteractiveMenu(unittest.TestCase):
         output = captured.getvalue()
         self.assertIn("Environment check exited with code", output)
 
-    @mock.patch("builtins.input", side_effect=["5", "y", "6"])
+    @mock.patch("builtins.input", side_effect=["5", "y", "8"])
     @mock.patch("himawari_cli.run_processor", return_value=[Path("output.png")])
     def test_run_processor_confirmed_then_exit(self, mock_run, mock_input):
         config = h.default_config()
@@ -755,7 +804,7 @@ class TestInteractiveMenu(unittest.TestCase):
         self.assertEqual(result, 0)
         mock_run.assert_called_once()
 
-    @mock.patch("builtins.input", side_effect=["5", "n", "6"])
+    @mock.patch("builtins.input", side_effect=["5", "n", "8"])
     @mock.patch("himawari_cli.run_processor")
     def test_run_processor_cancelled_then_exit(self, mock_run, mock_input):
         config = h.default_config()
@@ -763,13 +812,13 @@ class TestInteractiveMenu(unittest.TestCase):
         self.assertEqual(result, 0)
         mock_run.assert_not_called()
 
-    @mock.patch("builtins.input", side_effect=["6"])
+    @mock.patch("builtins.input", side_effect=["8"])
     def test_exit_immediately(self, mock_input):
         config = h.default_config()
         result = cli.interactive_menu(config)
         self.assertEqual(result, 0)
 
-    @mock.patch("builtins.input", side_effect=["invalid", "6"])
+    @mock.patch("builtins.input", side_effect=["invalid", "8"])
     def test_invalid_choice_then_exit(self, mock_input):
         config = h.default_config()
         captured = io.StringIO()
@@ -777,7 +826,7 @@ class TestInteractiveMenu(unittest.TestCase):
             result = cli.interactive_menu(config)
         self.assertEqual(result, 0)
         output = captured.getvalue()
-        self.assertIn("Choose a number from 1 to 6", output)
+        self.assertIn("Choose a number from 1 to 8", output)
 
 
 class TestMain(unittest.TestCase):
@@ -864,8 +913,8 @@ class TestMain(unittest.TestCase):
         self.assertEqual(result, 0)
         output = captured.getvalue()
         self.assertIn(h.APP_DISPLAY_NAME, output)
-        self.assertIn(f"Version: {h.APP_VERSION}", output)
-        self.assertIn("CLI:     himawari_cli.py", output)
+        self.assertIn(f"App version: {h.APP_VERSION}", output)
+        self.assertIn("himawari_cli.py", output)
         self.assertIn("Python:", output)
         self.assertIn("Project:", output)
         mock_run.assert_not_called()

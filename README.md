@@ -1,11 +1,11 @@
 # Himawari-8/9 Low-RAM Imagery Processor
 
 This project downloads Himawari-8 and Himawari-9 AHI-L1b HSD segments from NOAA
-AWS S3, processes them with Satpy, and writes either a single PNG or a GIF/MP4
-timelapse. The pipeline is designed for a conservative 10 GiB memory budget,
-with defaults that favor lower peak RAM over speed.
+AWS S3, processes them with Satpy, and writes PNG, JPEG, WebP, or GeoTIFF
+images — or GIF/MP4 timelapses. The pipeline is designed for a conservative
+10 GiB memory budget, with defaults that favor lower peak RAM over speed.
 
-> **Current build:** `2026.08.08.00` — see [What's New](#whats-new) at the
+> **Current build:** `2026.08.10.00` — see [What's New](#whats-new) at the
 > bottom of this file for the latest changes.
 
 ---
@@ -154,33 +154,35 @@ the same low-RAM engine:
 python himawari_lowram_simple.py
 ```
 
-It opens a smaller window with only the essentials:
+It opens a modern Dark/Light studio window with the streamlined essentials:
 
 **Run Setup tab:**
-- **Source** — URL, **Latest FLDK**, **Choose Scan**, **Local Files...**
-- **Product** — the same band/composite list as the full GUI.
+- **Source** — URL, **Latest FLDK**, **Choose Scan**, **Local Files...** (plus drag-and-drop).
+- **Product & Export** — the same band/composite list as the full GUI, plus
+  **Image Format** (`png`, `jpg`, `webp`, `tif`) and **IR Palette**
+  (`none`, `dvorak_bd`, `rainbow_ir`, `water_vapor`, `inferno`).
 - **Output** — Single Image / Timelapse, hours back, interval, FPS, animation
-  format (gif/mp4).
+  format (`gif`/`mp4`).
 - **Options** — the essentials:
-  - **Map style**: *Native flat map* or *Zoom Earth style flat map* (radio
-    buttons — no native-round-disk option).
-  - **Labels** toggle with a colour chooser and a size spinner.
-  - **Coastline & borders** toggle with a colour chooser and a **border width**
-    spinner.
+  - **Map style**: *Native round disk*, *Standard flat map*, or *Zoom Earth-style flat map*.
+  - **Labels**, **Coastline & borders**, and **Typhoon / cyclone tracks** toggles
+    with live colour swatches, size/width spinners, and **Center on Active Storm**.
+  - **Timestamp & satellite HUD badge** and **IR temperature colorbar** toggles.
   - **Output quality** dropdown (higher = higher-resolution flat maps).
-- **Flat-map region** — the four latitude/longitude bound fields plus a
-  **Pick Region (map)** button.
+- **Flat-map region** — the four latitude/longitude bound fields plus an
+  **Interactive Map...** region picker.
 - **Status** + **Start Processing** / **Stop**.
 
-**Advanced tab — Performance only:**
+**Advanced tab — Performance & Cache:**
 - Download workers, Dask workers + chunk size, RAM limit, **Max PNG Pixels**,
-  **Safe Mode** / **Best Performance** buttons, and the experimental **Use GPU**
-  toggle. The output/temp folder fields and the resampler selector are hidden —
-  they use the safe low-RAM defaults.
+  **Max Flat Pixels**, flat interpolation (`bilinear`/`nearest`),
+  **Safe / Balanced / Best Performance** auto-tune presets, experimental **Use GPU**
+  toggle, and live **Temp Cache** readout with 1-click **Clear Temp Cache**.
 
-**Bottom button row (all kept):** Quick Look, Pick Region, Test Data Host,
-Check Env, Quick Fix, Auto Fix, Check Overlays, Open Outputs, Open Last, Copy
-Paths/Error/Log/Settings, Update App, Help.
+**Bottom button row:** Quick Look (interactive zoom/pan), 3 TC Styles, Pick
+Region, Compare (split-slider side-by-side viewer), Test Data Host, Check Env,
+Quick Fix, Auto Fix, Open Outputs, Open Last, Copy Paths/Error/Log/Settings,
+plus **Dark / Light** theme toggle, Update App, and Help in the header.
 
 **What's locked (forced, not shown):**
 - Satellite layer = `standard` (the live/HD layers were removed program-wide).
@@ -188,7 +190,7 @@ Paths/Error/Log/Settings, Update App, Help.
 - Write metadata sidecar = **off** (always).
 - Resampler = `native` (the low-RAM default).
 - Night fallback = `hybrid`, crosshair/night-boundary off, segment-aware
-  downloads on, image format PNG — all sensible defaults, not exposed.
+  downloads on — sensible defaults without clutter.
 
 The simple GUI saves its own settings file (`himawari_simple_settings.json`) so
 it never clobbers the full GUI's saved settings. Everything heavy — downloads,
@@ -283,10 +285,9 @@ python check_environment.py --auto
 checkenv.bat
 ```
 
-Expected current version: **`2026.08.08.00`**. If `--version` shows an older
+Expected current version: **`2026.08.10.00`**. If `--version` shows an older
 value, the machine is not running the latest update. If `--plain` reports a
-different Python than the one used to launch the GUI, use `run_gui.bat`,
-`run_cli.bat`, `runcli.bat`, `check_environment.bat`, or `checkenv.bat` so the
+different Python than the one used to launch the GUI, use `himawari.bat` so the
 same Python environment is selected.
 
 ### Launch the GUI
@@ -482,20 +483,25 @@ Run without arguments, or with `--menu`, for a guided menu. Use `--run` with
 flags for repeatable commands:
 
 ```powershell
-python himawari_cli.py --run --composite "B13 (Infrared Window)" --mode "Single Image"
-python himawari_cli.py --run --composite "True Color Reproduction Image" --night-fallback-mode hybrid
-python himawari_cli.py --run --map-view flat --flat-min-lat -60 --flat-max-lat 60 --flat-min-lon 80 --flat-max-lon 200 --quality High
-python himawari_cli.py --run --map-view flat --flat-min-lat -60 --flat-max-lat 60 --flat-min-lon 80 --flat-max-lon 200 --flat-resolution-deg 0.05
-python himawari_cli.py --run --map-view flat --zoom-earth-style yes --map-labels yes --map-label-size 20 --border-lines yes --border-width 1.5 --night-boundary yes --crosshair yes --crosshair-type plus --crosshair-color "#ff0077"
-python himawari_cli.py --run --gpu-acceleration yes --composite "True Color Reproduction Image"
+python himawari_cli.py --run --composite "B13 (Infrared Window)" --ir-colormap dvorak_bd --ir-colorbar yes --timestamp-hud yes
+python himawari_cli.py --run --composite "True Color Reproduction Image" --region "Australia" --image-format webp --image-quality 90 --export-aspect "16:9 Full HD (1920x1080)"
+python himawari_cli.py --run --composite "Day Cloud Phase Distinction RGB" --map-view flat --region "Southeast Asia 3"
+python himawari_cli.py --run --composite "Volcanic Ash RGB" --timestamp-hud yes --hud-tz-offset 9 --hud-position top-right
+python himawari_cli.py --run --center-typhoon --follow-typhoon yes --mode Timelapse --hours-back 6 --interval-minutes 20
+python himawari_cli.py --batch-products "True Color Reproduction Image" "B13 (Infrared Window)" --batch-regions "Australia" "New Zealand"
+python himawari_cli.py --watch --watch-interval 600 --watch-wallpaper --timestamp-hud yes
+python himawari_cli.py --list-regions
+python himawari_cli.py --browse-scans
+python himawari_cli.py --cache-status
+python himawari_cli.py --clear-cache
 ```
 
 Use `--quality Standard`/`High`/`Very High`/`Ultra High`/`Native 1 km (very
 large)`/`Native 0.5 km (extreme, GeoTIFF)` for a friendly flat-map resolution
-(higher = higher resolution). It overrides `--flat-resolution-deg` when both are
-given; native output is always full sensor resolution. The live/HD satellite
-layers were removed, so there is no `--satellite-layer` flag any more — the
-standard layer is always used.
+(higher = higher resolution). Use `--region <name>` (see `--list-regions`) to
+auto-fill flat-map bounds without hand-typing latitude/longitude. The live/HD
+satellite layers were removed, so there is no `--satellite-layer` flag any more
+— the standard layer is always used.
 
 If you enable GPU acceleration from the CLI, choose one of the two supported
 true-color products. For B13, B11/SO2, and other single-band or specialty RGB
@@ -513,15 +519,26 @@ servers over SSH or any machine without a graphical display:
 python himawari_tui.py
 ```
 
-Move with the arrow keys (or `j`/`k`), press **Enter** to select, toggle, or
-edit a setting, **Left/Right** to cycle through list options, **q** or **Esc**
-to go back, and **?** for help. It groups every setting into *Source & Output*,
-*Map & Overlays*, and *Processing & Performance* screens, and offers **Check
-environment**, **Run render**, and **Update program** actions. The TUI shares
-`himawari_gui_settings.json` with the GUI, so a configuration made in one opens
-in the other. If your terminal can't run curses (for example a bare Windows
-Python without the `windows-curses` package), it falls back to the CLI menu;
-you can force that with `python himawari_tui.py --no-tui`.
+The redesigned TUI opens a **two-column studio dashboard** showing live
+navigation alongside your active scan, product, projection, overlay chips,
+engine limits, and readiness badge. Move with the arrow keys (or `j`/`k`),
+press **Enter** to select, toggle, or edit a setting, **Left/Right** to cycle
+options, **/** to live-filter long choice lists (products, regions, scans),
+**s** to save immediately, **r** to render, **q** or **Esc** to go back, and
+**?** for the keyboard reference card.
+
+Dashboard one-key studio shortcuts:
+- `b` — **Browse recent NOAA AWS scans** (searchable list)
+- `p` — **Quick Region Presets** (Australia, SE Asia, Pacific Islands, Full Disk, etc.)
+- `t` — **Center on Active Typhoon** (auto-crops flat bounds around the active eye)
+- `w` — **Live Watch** (auto-polls new 10-minute scans with optional wallpaper/rolling timelapse)
+- `B` — **Multi-Product Batch Queue** (shares temp segment cache across products)
+- `c` — **Clear Temp Cache** (also shown inside *Output & temp folders* with live size)
+
+It shares `himawari_gui_settings.json` with the Full GUI, so a configuration
+made in one opens in the other. If your terminal can't run curses (for example
+a bare Windows Python without `windows-curses`), it falls back to the CLI menu;
+force that with `python himawari_tui.py --no-tui`.
 
 ### Generate 3 True Color styles at once
 
@@ -562,10 +579,10 @@ python himawari_cli.py --version
 python check_environment.py --plain
 ```
 
-Current fixed build: **`2026.08.08.00`**. Processing logs should include:
+Current fixed build: **`2026.08.10.00`**. Processing logs should include:
 
 ```
-App version: 2026.08.08.00
+App version: 2026.08.10.00
 ```
 
 This build accepts Himawari-8 and Himawari-9 raw HSD file names and NOAA S3
@@ -633,9 +650,31 @@ before the processor observes the stop request.
   convective storm mappings where available in the installed Satpy AHI
   configuration.
 - Custom lazy composites:
+  - **Day Cloud Phase Distinction RGB** (`B03`, `B05`, `B13`) — separates liquid water clouds, cold ice cloud tops, and snow/glaciers
+  - **Volcanic Ash RGB** (`B11`, `B13`, `B14`, `B15`) — highlights silicate ash plumes (red/magenta) and SO₂ gas (green)
   - **Sandwich (B03 + B13)**
   - **B03 and B13 at night**
   - **Heavy Rainfall Potential**
+
+---
+
+## Studio Features & Modular Architecture
+
+All new studio features are cleanly organized inside the modular `himawari/`
+package while `himawari_lowram_processor.py` stays a 100% backward-compatible
+facade for scripts and tests:
+
+| Module | Capability |
+| --- | --- |
+| `himawari/hud.py` | Translucent corner **Timestamp & Satellite HUD** badge (UTC + optional local timezone offset `-14..+14`, satellite name, product name) across PNG, JPEG, WebP, and GeoTIFF outputs. |
+| `himawari/colormaps.py` | **Meteorological IR Color Palettes** (`dvorak_bd`, `rainbow_ir`, `water_vapor`, `inferno`) for B07–B16 single bands + optional `-90°C..+30°C` **IR temperature colorbar** legend. |
+| `himawari/composites.py` | Lazy Dask/xarray operational weather RGB composites: **Day Cloud Phase Distinction RGB** and **Volcanic Ash RGB**. |
+| `himawari/storm.py` | **Auto-Crop & Storm-Following Mode** for typhoons: 1-click *Center on Active Storm* plus frame-by-frame moving flat-map crops that track a cyclone eye smoothly across timelapses. |
+| `himawari/export.py` | **JPEG / WebP export** with quality control (`50–100`), **Aspect / Resolution Presets** (`16:9 4K 3840x2160`, `16:9 1080p`, `1:1 2048x2048`, `9:16 1080x1920`), and cross-platform desktop wallpaper setter. |
+| `himawari/cache.py` | **Temp Cache Manager** (live size readout, 1-click clear, configurable `max_temp_cache_gb` auto-LRU pruning) and **parallel multi-core `.bz2` decompression** for local HSD imports. |
+| `himawari/watch.py` | **Live Auto-Poll ("Watch Latest")** mode: polls NOAA AWS on a timer, skips already-rendered timestamps, optionally updates the desktop wallpaper, and optionally builds a rolling timelapse. |
+| `himawari/batch.py` | **Multi-Product / Multi-Region Batch Queue** that renders combinations of products and region presets sequentially while reusing downloaded temp segments. |
+| `himawari/viewer.py` | **Interactive Zoom/Pan Quick Look** viewer (scroll-wheel zoom, drag-to-pan, Fit/100%) and **Side-by-Side Split-Slider Comparison** dialog (`Compare` button). |
 
 ---
 
@@ -660,7 +699,7 @@ executable shown by the checker when installing or launching the app.
 ### Wrong version or old files
 
 **Symptom:** a friend says the fix is installed, but logs do not show
-`App version: 2026.08.08.00`.
+`App version: 2026.08.10.00`.
 
 **Likely cause:** their folder is still on an old commit, or they downloaded a
 ZIP before the latest push.
@@ -1043,12 +1082,9 @@ pick saves immediately. If you are on an older build, update.
 Run the local checks:
 
 ```powershell
-python -m py_compile himawari_lowram_processor.py
-python -m py_compile himawari_lowram_simple.py
-python -m py_compile himawari_cli.py
-python -m py_compile himawari_tui.py
-python -m pytest tests/
-python -c "import himawari_lowram_processor as h; print(len(h.BAND_RESOLUTION))"
+python -m py_compile himawari_lowram_processor.py himawari_lowram_simple.py himawari_cli.py himawari_tui.py check_environment.py install_requirements.py himawari/*.py
+python scripts/smoke_entry_points.py
+python -m pytest tests test_new_features.py -q
 ```
 
 Full live rendering requires network access to NOAA AWS S3 and the Satpy AHI
@@ -1057,6 +1093,57 @@ reader dependencies.
 ---
 
 ## What's New
+
+### 2026.08.10.00 — Complete UI Redesign, Modular `himawari/` Package & 10 Studio Features
+
+- **Dark / Light Studio UI Overhaul across every program:**
+  - **Full & Simple GUIs:** Elevated card surfaces, persistent **Dark / Light**
+    theme toggle (with native Windows dark titlebar), live readiness status
+    pill, color-coded activity log with Clear button, live color-picker
+    swatches, upgraded Region Picker (quick region chips + cursor lat/lon),
+    searchable Scan Browser, and clean memory/timer teardown (zero leaks).
+  - **TUI (`himawari_tui.py`):** Redesigned two-column framed dashboard
+    (Navigation + live Active Configuration), framed settings table with live
+    Field Inspector card, `/` instant search filter on long lists, centered
+    Confirm modal, `ESCDELAY=25`, and 1-key tool hotkeys (`b`, `p`, `t`, `w`,
+    `B`, `c`).
+  - **CLI & Environment Doctor:** TTY-only ANSI styling (`NO_COLOR`-aware),
+    clean progress bars, instant Windows NTFS ACL write-check fix, and polished
+    `himawari.bat` launcher.
+- **Timestamp & Satellite HUD Watermark:** Translucent midnight-glass corner
+  badge burning scan UTC (+ optional local timezone offset), satellite ID, and
+  product name onto PNG/JPG/WebP/GeoTIFF and timelapse frames.
+- **Meteorological IR Color Palettes & Colorbar:** `dvorak_bd` (Typhoon BD),
+  `rainbow_ir`, `water_vapor`, and `inferno` LUTs for B07–B16 single bands,
+  plus an optional `-90°C..+30°C` temperature colorbar legend.
+- **2 New Operational RGB Composites:** **Day Cloud Phase Distinction RGB**
+  (`B03`/`B05`/`B13`) and **Volcanic Ash RGB** (`B11`/`B13`/`B14`/`B15`), built
+  lazily with xarray/Dask.
+- **Typhoon Auto-Crop & Storm-Following Mode:** 1-click **Center on Active
+  Storm** (GUI, TUI `t`, CLI `--center-typhoon`) plus per-frame moving
+  flat-map crops (`follow_typhoon` / `--follow-typhoon`) that track the eye
+  across timelapses with uniform frame dimensions.
+- **WebP / JPEG Export & Aspect/Resolution Presets:** Export directly to
+  `.jpg` or `.webp` with configurable quality (`50–100`) and optional
+  center-crop/resize presets (`16:9 4K`, `16:9 1080p`, `1:1 Square`, `9:16
+  Vertical`).
+- **Temp Cache Manager & Parallel `.bz2` Decompression:** Live cache usage
+  readout, 1-click Clear Cache, automatic LRU pruning (`max_temp_cache_gb` /
+  `--max-cache-gb`), and multi-core `.bz2` decompression for local HSD imports.
+- **Live Auto-Poll ("Watch Latest") Mode:** Continuously watches NOAA AWS for
+  new 10-minute scans with optional desktop wallpaper updates and rolling
+  timelapses (GUI `Watch Live...`, TUI `w`, CLI `--watch`).
+- **Multi-Product / Multi-Region Batch Queue:** Queue multiple products and
+  regions in one run while reusing cached segments (GUI `Batch...`, TUI `B`,
+  CLI `--batch-products` / `--batch-regions`).
+- **Interactive Zoom/Pan Quick Look & Split-Slider Compare:** Scroll-wheel
+  zoom and click-drag pan inside Quick Look, plus an interactive side-by-side
+  split-slider comparator (`Compare` button) for comparing `3 TC Styles` or any
+  two outputs.
+- **Memory-Leak & Reliability Fixes:** Fixed Tk handler/image/timer leaks,
+  file-log level capture (`INFO`), ETA estimator zero-elapsed skew, flat-map
+  empty-output rounding and pixel-budget overflow errors, single-band Zoom
+  Earth invalid fill, and mutable default folder bindings.
 
 ### 2026.07.04.01 — Visible labels/borders, Output Quality, standard layer only
 

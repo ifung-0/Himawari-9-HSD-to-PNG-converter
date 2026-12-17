@@ -12,6 +12,7 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+import uuid
 import warnings
 import zipfile
 from contextlib import contextmanager
@@ -927,8 +928,11 @@ def check_writable_folder_target(name: str, path: Path) -> CheckResult:
 
     probe_path: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(prefix=".himawari_env_check_", dir=probe_dir, delete=False) as probe:
-            probe_path = Path(probe.name)
+        # Avoid tempfile.NamedTemporaryFile here: on Windows NTFS ACL-restricted
+        # folders where os.access(W_OK) still returns True, _mkstemp_inner retries
+        # PermissionError up to TMP_MAX (2,147,483,647) times and hangs.
+        probe_path = probe_dir / f".himawari_env_check_{os.getpid()}_{uuid.uuid4().hex[:8]}.tmp"
+        with open(probe_path, "wb") as probe:
             probe.write(b"ok")
     except Exception as exc:
         return CheckResult(
@@ -1665,14 +1669,51 @@ def result_counts(results: list[CheckResult]) -> tuple[int, int, int]:
     return ok, warnings, failures
 
 
+def _ansi_enabled() -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    try:
+        if not sys.stdout.isatty():
+            return False
+    except Exception:
+        return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.GetStdHandle(-11)
+            mode = ctypes.c_uint32()
+            if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+        except Exception:
+            pass
+    return True
+
+
+def _c(text: str, code: str) -> str:
+    if not _ansi_enabled():
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
 def status_label(result: CheckResult) -> str:
     if result.ok:
         return "OK"
     return "FAIL" if result.critical else "WARN"
 
 
+def _styled_badge(result: CheckResult) -> str:
+    label = f"[{status_label(result):4}]"
+    if result.ok:
+        return _c(label, "1;32")
+    return _c(label, "1;31" if result.critical else "1;33")
+
+
 def print_banner() -> None:
-    print("Himawari-8/9 processor environment check")
+    print(_c("Himawari-8/9 processor environment check", "1;36"))
+    if _ansi_enabled():
+        print(_c("-" * 64, "36"))
     try:
         import himawari_lowram_processor as app
 
@@ -1687,7 +1728,9 @@ def print_banner() -> None:
 def print_summary(results: list[CheckResult]) -> None:
     ok, warnings, failures = result_counts(results)
     print()
-    print(f"Summary: {ok} OK, {warnings} warning(s), {failures} critical failure(s)")
+    summary = f"Summary: {ok} OK, {warnings} warning(s), {failures} critical failure(s)"
+    color = "1;31" if failures else ("1;33" if warnings else "1;32")
+    print(_c(summary, color))
 
 
 def print_results(results: list[CheckResult], grouped: bool = True) -> None:
@@ -1706,9 +1749,9 @@ def print_results(results: list[CheckResult], grouped: bool = True) -> None:
         if not items:
             continue
         name_width = max(len(result.name) for result in items)
-        print(f"{group}:")
+        print(_c(f"{group}:", "1;36"))
         for result in items:
-            print(f"  [{status_label(result):4}] {result.name:<{name_width}}  {result.detail}")
+            print(f"  {_styled_badge(result)} {result.name:<{name_width}}  {result.detail}")
         print()
     print_summary(results)
 

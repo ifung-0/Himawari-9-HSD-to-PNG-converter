@@ -119,6 +119,18 @@ class FakeEvent:
 
 
 class ProcessorTests(unittest.TestCase):
+    def setUp(self):
+        self._test_tmpdir = tempfile.TemporaryDirectory()
+        base = h.Path(self._test_tmpdir.name).resolve()
+        self._saved_dirs = (h.OUTPUT_DIR, h.TEMP_DIR, h.LOG_DIR)
+        h.OUTPUT_DIR = base / "outputs"
+        h.TEMP_DIR = base / "temp"
+        h.LOG_DIR = base / "logs"
+
+    def tearDown(self):
+        h.OUTPUT_DIR, h.TEMP_DIR, h.LOG_DIR = self._saved_dirs
+        self._test_tmpdir.cleanup()
+
     def test_configure_known_warning_filters_suppresses_noisy_optional_gpu_and_projection_warnings(self):
         with warnings.catch_warnings(record=True) as captured:
             warnings.simplefilter("always")
@@ -764,9 +776,9 @@ class ProcessorTests(unittest.TestCase):
 
     @mock.patch("himawari_lowram_processor.gpu_support_status")
     def test_build_gpu_custom_composite_returns_cpu_backed_dask_chunks(self, mock_status):
-        mock_status.return_value = h.GpuSupportStatus(True, "ready", device_name="Test GPU", device_count=1)
-        if not h.gpu_support_status().ok:
+        if not h.has_module("cupy"):
             self.skipTest("CuPy GPU support is not available")
+        mock_status.return_value = h.GpuSupportStatus(True, "ready", device_name="Test GPU", device_count=1)
         area = AreaDefinition(
             "test",
             "test",
@@ -1354,14 +1366,13 @@ class ProcessorTests(unittest.TestCase):
             ("user_url", "   ", "Himawari URL"),
             ("mode", "Movie", "MODE"),
             ("composite_choice", "Not a product", "Unsupported"),
-            ("satellite_layer_mode", "cinematic", "Satellite layer"),
             ("interval_minutes", 0, "INTERVAL_MINUTES"),
             ("hours_back", 0, "HOURS_BACK"),
             ("fps", 0, "FPS"),
             ("dask_num_workers", 0, "Dask workers"),
             ("dask_chunk_size", "256MiB", "Dask chunk size"),
             ("ram_limit_gb", 0, "RAM limit"),
-            ("image_format", "jpg", "IMAGE_FORMAT"),
+            ("image_format", "bmp", "IMAGE_FORMAT"),
             ("timelapse_format", "avi", "TIMELAPSE_FORMAT"),
             ("resampler", "bilinear", "RESAMPLER"),
             ("ram_limit_gb", float("nan"), "RAM limit"),
@@ -1375,8 +1386,11 @@ class ProcessorTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     h.validate_configuration(config)
 
-    def test_layer_defaults_config_applies_live_hd_flat_true_color_defaults(self):
-        for mode in ("live", "hd"):
+    def test_layer_defaults_config_is_noop_and_collapses_legacy_layers(self):
+        # Only the standard satellite layer remains (live/HD were removed). Any
+        # legacy value collapses to "standard" and the user's projection/overlay
+        # choices are preserved exactly (no forced flat/Zoom Earth look).
+        for mode in ("standard", "live", "hd", "zoom_earth", "anything"):
             with self.subTest(mode=mode):
                 config = h.default_config()
                 config.satellite_layer_mode = mode
@@ -1393,18 +1407,18 @@ class ProcessorTests(unittest.TestCase):
 
                 effective = h.layer_defaults_config(config)
 
-                self.assertEqual(effective.satellite_layer_mode, mode)
-                self.assertEqual(effective.composite_choice, "True Color Reproduction Image")
-                self.assertEqual(effective.map_view, "flat")
-                self.assertTrue(effective.zoom_earth_style)
-                self.assertTrue(effective.use_night_fallback)
-                self.assertEqual(effective.night_fallback_mode, "hybrid")
-                self.assertTrue(effective.add_border_lines)
-                self.assertTrue(effective.add_map_labels)
+                self.assertEqual(effective.satellite_layer_mode, "standard")
+                self.assertEqual(effective.composite_choice, "B13 (Infrared Window)")
+                self.assertEqual(effective.map_view, "native")
+                self.assertFalse(effective.zoom_earth_style)
+                self.assertFalse(effective.use_night_fallback)
+                self.assertEqual(effective.night_fallback_mode, "whole_frame_ir")
+                self.assertFalse(effective.add_map_labels)
                 self.assertEqual(effective.map_label_size, 24)
-                self.assertFalse(effective.add_crosshair)
-                self.assertEqual(effective.border_line_color, "#00ff00")
-                self.assertEqual(effective.border_line_width, 1.0)
+                self.assertTrue(effective.add_crosshair)
+                self.assertEqual(effective.border_line_color, "green")
+                self.assertEqual(effective.border_line_width, 2.5)
+                self.assertFalse(h.is_enhanced_satellite_layer(effective))
 
     def test_setup_status_reports_non_numeric_values_without_crashing(self):
         config = h.default_config()
@@ -1739,6 +1753,7 @@ class ProcessorTests(unittest.TestCase):
         config = h.default_config()
         config.map_view = "flat"
         config.flat_resolution_deg = 0.005
+        config.max_flat_map_pixels = 1_000
 
         with self.assertRaisesRegex(ValueError, "Flat map would be"):
             h.validate_flat_map_settings(config)
@@ -2450,7 +2465,7 @@ class ProcessorTests(unittest.TestCase):
 
         errors = h.setup_configuration_errors(config)
 
-        self.assertTrue(any("require flat map output" in error for error in errors))
+        self.assertTrue(any("requires flat map output" in error for error in errors))
 
     def test_apply_flat_map_visual_overlays_draws_supported_png_layers(self):
         from PIL import Image
@@ -3247,22 +3262,23 @@ class ProcessorTests(unittest.TestCase):
             h.Path(kwargs["filename"]).write_bytes(b"saved")
 
         scene.save_dataset.side_effect = save_dataset
-        output = h.Path("out.png")
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            output = h.Path(tmp_dir) / "out.png"
 
-        result = h.save_dataset_with_optional_overlay(
-            scene,
-            "dataset",
-            output,
-            "simple_image",
-            enhance=False,
-            overlay={"color": (0, 255, 0)},
-            fill_value=0,
-        )
+            result = h.save_dataset_with_optional_overlay(
+                scene,
+                "dataset",
+                output,
+                "simple_image",
+                enhance=False,
+                overlay={"color": (0, 255, 0)},
+                fill_value=0,
+            )
 
-        self.assertEqual(scene.save_dataset.call_count, 2)
-        self.assertIn("overlay", scene.save_dataset.call_args_list[0].kwargs)
-        self.assertNotIn("overlay", scene.save_dataset.call_args_list[1].kwargs)
-        self.assertEqual(result, output)
+            self.assertEqual(scene.save_dataset.call_count, 2)
+            self.assertIn("overlay", scene.save_dataset.call_args_list[0].kwargs)
+            self.assertNotIn("overlay", scene.save_dataset.call_args_list[1].kwargs)
+            self.assertEqual(result, output)
 
     def test_png_empty_image_retries_as_geotiff(self):
         scene = mock.Mock()
@@ -3272,21 +3288,23 @@ class ProcessorTests(unittest.TestCase):
             h.Path(kwargs["filename"]).write_bytes(b"saved")
 
         scene.save_dataset.side_effect = save_dataset
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            output = h.Path(tmp_dir) / "out.png"
+            expected_tif = h.Path(tmp_dir) / "out.tif"
+            result = h.save_dataset_with_optional_overlay(
+                scene,
+                "dataset",
+                output,
+                "simple_image",
+                enhance=False,
+                overlay=None,
+                fill_value=0,
+            )
 
-        result = h.save_dataset_with_optional_overlay(
-            scene,
-            "dataset",
-            h.Path("out.png"),
-            "simple_image",
-            enhance=False,
-            overlay=None,
-            fill_value=0,
-        )
-
-        self.assertEqual(scene.save_dataset.call_count, 2)
-        self.assertEqual(scene.save_dataset.call_args_list[1].kwargs["writer"], "geotiff")
-        self.assertTrue(scene.save_dataset.call_args_list[1].kwargs["filename"].endswith(".tif"))
-        self.assertEqual(result, h.Path("out.tif"))
+            self.assertEqual(scene.save_dataset.call_count, 2)
+            self.assertEqual(scene.save_dataset.call_args_list[1].kwargs["writer"], "geotiff")
+            self.assertTrue(scene.save_dataset.call_args_list[1].kwargs["filename"].endswith(".tif"))
+            self.assertEqual(result, expected_tif)
 
     def test_rgb_geotiff_validation_rejects_constant_near_black(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -3677,33 +3695,34 @@ class ProcessorTests(unittest.TestCase):
         scene = mock.Mock()
         scene.load.return_value = None
         mock_scene_class.return_value = scene
-        output = h.Path("out.png")
-        mock_custom_save.return_value = output
-        config = h.default_config()
-        config.map_view = "flat"
-        config.composite_choice = "True Color Reproduction Image"
-        config.use_night_fallback = False
-        info = h.parse_url(h.USER_URL)
-        expected_segments = len(
-            h.required_bands(
-                "True Color Reproduction Image",
-                use_night_fallback=False,
-                night_fallback_mode=config.night_fallback_mode,
-            )
-        ) * info.total_segments
-        mock_download.return_value = [h.Path(f"segment-{idx}.dat") for idx in range(expected_segments)]
-        dt = h.datetime.strptime(info.timestamp, "%Y%m%d_%H%M")
-        area = h.flat_map_area(config)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            output = h.Path(tmp_dir) / "out.png"
+            mock_custom_save.return_value = output
+            config = h.default_config()
+            config.map_view = "flat"
+            config.composite_choice = "True Color Reproduction Image"
+            config.use_night_fallback = False
+            info = h.parse_url(h.USER_URL)
+            expected_segments = len(
+                h.required_bands(
+                    "True Color Reproduction Image",
+                    use_night_fallback=False,
+                    night_fallback_mode=config.night_fallback_mode,
+                )
+            ) * info.total_segments
+            mock_download.return_value = [h.Path(f"segment-{idx}.dat") for idx in range(expected_segments)]
+            dt = h.datetime.strptime(info.timestamp, "%Y%m%d_%H%M")
+            area = h.flat_map_area(config)
 
-        result = h.process_frame(dt, info, area, 0, 1, config=config)
+            result = h.process_frame(dt, info, area, 0, 1, config=config)
 
-        self.assertEqual(result, output)
-        scene.load.assert_not_called()
-        mock_resample.assert_not_called()
-        mock_satpy_save.assert_not_called()
-        mock_custom_save.assert_called_once()
-        self.assertEqual(mock_custom_save.call_args.args[1], "True Color Reproduction Image")
-        self.assertEqual(mock_custom_save.call_args.args[2], area)
+            self.assertEqual(result, output)
+            scene.load.assert_not_called()
+            mock_resample.assert_not_called()
+            mock_satpy_save.assert_not_called()
+            mock_custom_save.assert_called_once()
+            self.assertEqual(mock_custom_save.call_args.args[1], "True Color Reproduction Image")
+            self.assertEqual(mock_custom_save.call_args.args[2], area)
 
     def test_require_module_reports_missing_dependency(self):
         with self.assertRaises(RuntimeError):
@@ -3855,32 +3874,35 @@ class ProcessorTests(unittest.TestCase):
         mock_native_compatibility,
         _mock_cleanup,
     ):
-        original_scene = mock.Mock()
-        original_scene.load.return_value = None
         attrs = {"area": h.flat_map_area(h.default_config()), "sensor": "ahi"}
         bands = {
             band: xr.DataArray(da.ones((4, 4), chunks=(2, 2)) * 50, dims=("y", "x"), attrs=attrs)
             for band in ("B01", "B02", "B03", "B04")
         }
+        original_scene = mock.MagicMock()
+        original_scene.__getitem__.side_effect = lambda key: bands[key]
+        original_scene.load.return_value = None
         fallback_scene = mock.MagicMock()
         fallback_scene.__getitem__.side_effect = lambda key: bands[key]
         fallback_scene.__setitem__.return_value = None
         fallback_scene.load.return_value = None
         mock_scene_class.return_value = original_scene
         mock_direct_sample.return_value = fallback_scene
-        mock_save.return_value = h.Path("out.png")
-        mock_download.return_value = [h.Path(f"segment-{idx}.dat") for idx in range(40)]
-        config = h.default_config()
-        config.map_view = "flat"
-        config.composite_choice = "True Color Reproduction Image"
-        config.use_night_fallback = False
-        info = h.parse_url(h.USER_URL)
-        dt = h.datetime.strptime(info.timestamp, "%Y%m%d_%H%M")
-        master_area = h.flat_map_area(config)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            expected_out = h.Path(tmp_dir) / "out.png"
+            mock_save.return_value = expected_out
+            mock_download.return_value = [h.Path(f"segment-{idx}.dat") for idx in range(40)]
+            config = h.default_config()
+            config.map_view = "flat"
+            config.composite_choice = "True Color Reproduction Image"
+            config.use_night_fallback = False
+            info = h.parse_url(h.USER_URL)
+            dt = h.datetime.strptime(info.timestamp, "%Y%m%d_%H%M")
+            master_area = h.flat_map_area(config)
 
-        result = h.process_frame(dt, info, master_area, 0, 1, config=config)
+            result = h.process_frame(dt, info, master_area, 0, 1, config=config)
 
-        self.assertEqual(result, h.Path("out.png"))
+            self.assertEqual(result, expected_out)
         self.assertEqual(original_scene.load.call_count, 4)
         self.assertEqual(mock_scene_class.call_count, 1)
         mock_native_compatibility.assert_not_called()
@@ -4087,7 +4109,12 @@ class ProcessorTests(unittest.TestCase):
             def progress(message, current, total):
                 events.append((message, current, total))
 
-            mock_stream.side_effect = [task.destination for task in tasks]
+            def fake_stream(task, cancel_event=None):
+                task.destination.parent.mkdir(parents=True, exist_ok=True)
+                task.destination.write_bytes(b"segment")
+                return task.destination
+
+            mock_stream.side_effect = fake_stream
 
             result = h.download_segments(tasks, workers=1, progress=progress)
 
@@ -4467,23 +4494,22 @@ class ProcessorTests(unittest.TestCase):
     @mock.patch("himawari_lowram_processor.validate_runtime_dependencies")
     @mock.patch("himawari_lowram_processor.common_area_from_frames")
     @mock.patch("himawari_lowram_processor.find_latest_fldk_url")
-    def test_run_live_layer_resolves_latest_himawari8_before_processing(
+    def test_run_standard_layer_keeps_user_url_and_product(
         self,
         mock_latest,
         mock_common_area,
         _mock_validate,
         mock_process,
     ):
+        # The live/HD layers were removed: even a legacy "live" value collapses to
+        # standard, so run() must NOT resolve a latest scan and must keep the
+        # user's URL and product exactly.
         original_url = (
             "https://noaa-himawari8.s3.amazonaws.com/AHI-L1b-FLDK/2022/12/13/0400/"
             "HS_H08_20221213_0400_B01_FLDK_R10_S0110.DAT.bz2"
         )
-        resolved_url = (
-            "https://noaa-himawari8.s3.amazonaws.com/AHI-L1b-FLDK/2022/12/14/0520/"
-            "HS_H08_20221214_0520_B01_FLDK_R10_S0110.DAT.bz2"
-        )
-        mock_latest.return_value = resolved_url
-        mock_process.return_value = h.Path("live.png")
+        mock_common_area.return_value = mock.Mock(width=10, height=10)
+        mock_process.return_value = h.Path("standard.png")
         config = h.default_config()
         config.user_url = original_url
         config.satellite_layer_mode = "live"
@@ -4491,15 +4517,15 @@ class ProcessorTests(unittest.TestCase):
 
         result = h.run(config)
 
-        self.assertEqual(result, [h.Path("live.png")])
-        mock_latest.assert_called_once_with(sat_id="HS_H08")
-        mock_common_area.assert_not_called()
-        self.assertEqual(mock_process.call_args.args[1].timestamp, "20221214_0520")
+        self.assertEqual(result, [h.Path("standard.png")])
+        mock_latest.assert_not_called()
+        mock_common_area.assert_called_once()
+        self.assertEqual(mock_process.call_args.args[1].timestamp, "20221213_0400")
         runtime_config = mock_process.call_args.kwargs["config"]
-        self.assertEqual(runtime_config.user_url, resolved_url)
-        self.assertEqual(runtime_config.satellite_layer_mode, "live")
-        self.assertEqual(runtime_config.composite_choice, "True Color Reproduction Image")
-        self.assertEqual(getattr(h.run, "last_config").user_url, resolved_url)
+        self.assertEqual(runtime_config.user_url, original_url)
+        self.assertEqual(runtime_config.satellite_layer_mode, "standard")
+        self.assertEqual(runtime_config.composite_choice, "B13 (Infrared Window)")
+        self.assertEqual(getattr(h.run, "last_config").user_url, original_url)
         self.assertEqual(config.user_url, original_url)
 
     @mock.patch("himawari_lowram_processor.process_frame")
@@ -5168,18 +5194,15 @@ class ProcessorTests(unittest.TestCase):
         self.assertTrue(any("GPU acceleration enabled: ready" in message for message in messages))
         self.assertTrue(any("custom true-color math only" in message for message in messages))
 
-    def test_gui_satellite_layer_hd_applies_defaults_without_changing_url(self):
+    def test_gui_legacy_hd_layer_collapses_to_standard_without_changing_settings(self):
+        # The live/HD layers were removed: a legacy "hd" value collapses to
+        # "standard" and the user's projection/overlay choices are untouched.
         app = object.__new__(h.HimawariProcessorApp)
         app.url_var = FakeVar("https://example.test/original.dat")
         app.satellite_layer_var = FakeVar("hd")
         app.composite_var = FakeVar("B13 (Infrared Window)")
         app.map_view_var = FakeVar("native")
         app.zoom_earth_style_var = FakeVar(False)
-        app.night_fallback_var = FakeVar(False)
-        app.night_fallback_mode_var = FakeVar("whole_frame_ir")
-        app.border_lines_var = FakeVar(False)
-        app.map_labels_var = FakeVar(False)
-        app.crosshair_var = FakeVar(True)
         app.border_color_var = FakeVar("green")
         app.border_width_var = FakeVar("2.5")
         app._append_log = mock.Mock()
@@ -5188,17 +5211,13 @@ class ProcessorTests(unittest.TestCase):
 
         h.HimawariProcessorApp._apply_satellite_layer_defaults(app)
 
+        self.assertEqual(app.satellite_layer_var.get(), "standard")
         self.assertEqual(app.url_var.get(), "https://example.test/original.dat")
-        self.assertEqual(app.composite_var.get(), "True Color Reproduction Image")
-        self.assertEqual(app.map_view_var.get(), "flat")
-        self.assertTrue(app.zoom_earth_style_var.get())
-        self.assertTrue(app.night_fallback_var.get())
-        self.assertEqual(app.night_fallback_mode_var.get(), "hybrid")
-        self.assertTrue(app.border_lines_var.get())
-        self.assertTrue(app.map_labels_var.get())
-        self.assertFalse(app.crosshair_var.get())
-        self.assertEqual(app.border_color_var.get(), "#00ff00")
-        self.assertEqual(app.border_width_var.get(), "1.0")
+        self.assertEqual(app.composite_var.get(), "B13 (Infrared Window)")
+        self.assertEqual(app.map_view_var.get(), "native")
+        self.assertFalse(app.zoom_earth_style_var.get())
+        self.assertEqual(app.border_color_var.get(), "green")
+        self.assertEqual(app.border_width_var.get(), "2.5")
         app._write_current_settings.assert_called_once()
 
     def test_gui_sync_runtime_run_state_uses_resolved_live_config_and_log_path(self):

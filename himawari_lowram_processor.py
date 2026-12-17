@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import bz2
 import concurrent.futures
+import functools
 import gc
 import hashlib
 import importlib.util
@@ -103,17 +104,30 @@ except KeyboardInterrupt:
     )
     raise SystemExit(130) from None
 
+from himawari import (
+    batch as himawari_batch,
+    cache as himawari_cache,
+    colormaps as himawari_colormaps,
+    composites as himawari_composites,
+    export as himawari_export,
+    hud as himawari_hud,
+    storm as himawari_storm,
+    viewer as himawari_viewer,
+    watch as himawari_watch,
+)
+
 
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-APP_VERSION = "2026.08.09.00"
+APP_VERSION = "2026.08.10.00"
 APP_DISPLAY_NAME = "Himawari-8/9 Low-RAM Processor"
 USER_URL = "https://noaa-himawari9.s3.amazonaws.com/AHI-L1b-FLDK/2024/07/25/0400/HS_H09_20240725_0400_B01_FLDK_R10_S0110.DAT.bz2"
 MODE = "Single Image"  # "Single Image" or "Timelapse"
 COMPOSITE_CHOICE = "True Color Reproduction Image"
 SATELLITE_LAYER_MODE = "standard"
-SATELLITE_LAYER_MODES = ("standard", "live", "hd")
+# The live/HD satellite layers were removed; only the standard layer remains.
+SATELLITE_LAYER_MODES = ("standard",)
 
 HOURS_BACK = 72
 INTERVAL_MINUTES = 20
@@ -128,7 +142,23 @@ DOWNLOAD_MAX_RETRIES = 3  # extra passes over still-missing segments before givi
 DOWNLOAD_RETRY_BACKOFF_SECONDS = 6.0  # pause between retry passes (transient DNS/network)
 TIMELAPSE_FORMAT = "gif"  # "gif" or "mp4"
 DELETE_TIMELAPSE_FRAMES = True
-IMAGE_FORMAT = "png"  # Use "tif" for chunked GeoTIFF writes on very large outputs.
+IMAGE_FORMAT = "png"  # "png", "jpg", "webp", or "tif" (GeoTIFF for large outputs).
+IMAGE_QUALITY = 92
+EXPORT_ASPECT_PRESETS = himawari_export.EXPORT_ASPECT_PRESETS
+EXPORT_ASPECT_ORDER = himawari_export.EXPORT_ASPECT_ORDER
+EXPORT_ASPECT_PRESET = EXPORT_ASPECT_ORDER[0]
+SUPPORTED_RASTER_FORMATS = himawari_export.SUPPORTED_RASTER_FORMATS
+IR_COLORMAPS = himawari_colormaps.IR_COLORMAPS
+IR_COLORMAP_LABELS = himawari_colormaps.IR_COLORMAP_LABELS
+IR_COLORMAP = "none"
+ADD_IR_COLORBAR = False
+HUD_POSITIONS = himawari_hud.HUD_POSITIONS
+ADD_TIMESTAMP_HUD = False
+HUD_TZ_OFFSET_HOURS = 0.0
+HUD_POSITION = "bottom-left"
+FOLLOW_TYPHOON = False
+FOLLOW_TYPHOON_SPAN_DEG = 14.0
+MAX_TEMP_CACHE_GB = 0.0
 OUTPUT_TEMPLATE = "Himawari_{area}_{scan_time}_{product}"
 RESAMPLER = "native"  # "native" is required for full-disk low-RAM processing.
 ADD_BORDER_LINES = False
@@ -143,17 +173,54 @@ ADD_CROSSHAIR = False
 CROSSHAIR_TYPE = "target"
 CROSSHAIR_COLOR = "#7c3cff"
 ZOOM_EARTH_STYLE = False
+# Overlay drawing is resolution-aware: the user's border width and label size are
+# treated as a "visual weight" defined at OVERLAY_REFERENCE_DIM pixels and scaled
+# up for larger images, so a 16 px label / 1 px border is not invisibly small on a
+# 22000 px native full-disk. Images at or below the reference are left unchanged
+# (scale clamped to >= 1.0), so existing flat-map output looks the same.
+OVERLAY_REFERENCE_DIM = 3000
+OVERLAY_MAX_RENDER_SCALE = 24.0
 FLAT_MAP_INVALID_FILL = (30, 34, 40)  # neutral mid-dark gray: bright enough to read as "ocean" not "black" against the disk
 FLAT_MAP_SOURCE_VALID_MIN = 1.0e-6
 FLAT_MAP_BASEMAP_OCEAN = (30, 34, 40)  # neutral mid-dark gray-blue basemap: recedes but doesn't look black; minimal blue cast
 FLAT_MAP_BASEMAP_LAND = (60, 72, 60)
 FLAT_MAP_BASEMAP_COAST = (122, 134, 126)
-FLAT_MAP_LIMB_FADE_FRACTION = 0.05
+FLAT_MAP_LIMB_FADE_FRACTION = 0.08
 FLAT_MAP_LIMB_FADE_MIN_PX = 8
-FLAT_MAP_LIMB_FADE_MAX_PX = 240
+FLAT_MAP_LIMB_FADE_MAX_PX = 400
 FLAT_MAP_ZOOM_OVERLAY_OPACITY = 200
 FLAT_MAP_ZOOM_CROSSHAIR_OPACITY_SCALE = 0.78
-SATELLITE_LAYER_BORDER_COLOR = "#00ff00"  # bright green border for the live/hd satellite layers
+SATELLITE_LAYER_BORDER_COLOR = "#00ff00"  # default green used by the border-colour picker (the live/HD layers that also used it were removed)
+# Typhoon / tropical-cyclone track overlay. Off by default; when enabled the
+# processor draws the past track, current position and forecast track for any
+# active storm whose data falls inside the rendered map (see draw_typhoon_tracks).
+ADD_TYPHOON_TRACKS = False
+TYPHOON_TRACK_COLOR = "#ff3b3b"  # default track/label colour (bright red)
+# "auto"  -> look for a local himawari_typhoon_tracks.json, then (best effort) a
+#            public feed. Set to a file path, a folder, or an http(s) URL to
+#            override. Empty string behaves like "auto".
+TYPHOON_DATA_SOURCE = "auto"
+TYPHOON_TRACKS_FILENAME = "himawari_typhoon_tracks.json"
+# A track point counts as "current" for a scan when it is within this many hours
+# of the scan time; storms with no point inside the window are not drawn.
+TYPHOON_MATCH_WINDOW_HOURS = 9.0
+# Best-effort public feed used only when typhoon_data_source is "auto"/empty and
+# no local file is present. Network failures are swallowed (the overlay simply
+# does not draw), so a missing/blocked feed never breaks a render.
+TYPHOON_REMOTE_FEED_URL = "https://www.gdacs.org/gdacsapi/api/events/geteventlist/MAP?eventtypes=TC"
+TYPHOON_REMOTE_TIMEOUT_SECONDS = 12
+# Saffir-Simpson-style intensity colours keyed by 1-min sustained wind (knots).
+# Used to tint the current-position marker so stronger storms read as "hotter".
+TYPHOON_INTENSITY_COLORS = (
+    (137, "#c800ff"),  # >= 137 kt: violent typhoon / Cat 5
+    (113, "#ff2b2b"),  # 113-136 kt: very strong typhoon / Cat 4
+    (96, "#ff7f0e"),   # 96-112 kt: Cat 3
+    (83, "#ffb000"),   # 83-95 kt: Cat 2
+    (64, "#ffd21e"),   # 64-82 kt: Cat 1 / typhoon
+    (48, "#4cd964"),   # 48-63 kt: severe tropical storm
+    (34, "#34c7d6"),   # 34-47 kt: tropical storm
+    (0, "#9aa7b4"),    # < 34 kt: tropical depression
+)
 FLAT_MAP_DIRECT_SAMPLE_CHUNK = 256
 GPU_CUSTOM_COMPOSITE_MAX_CHUNK_EDGE = 512
 GPU_CUSTOM_COMPOSITE_MAX_CHUNK_PIXELS = 262_144
@@ -206,6 +273,8 @@ OUTPUT_QUALITY_LEVELS: tuple[tuple[str, float], ...] = (
 )
 # Display name shown when the resolution does not match a named preset.
 CUSTOM_QUALITY_LABEL = "Custom"
+# Backwards-compatible alias used by older front-ends/tests for the same label.
+OUTPUT_QUALITY_CUSTOM = CUSTOM_QUALITY_LABEL
 # ProcessorConfig field default for flat-map resampling.
 FLAT_MAP_INTERPOLATION = "bilinear"
 # RAM tiers (GiB) -> auto flat-map pixel budget. Order matters: first tier whose
@@ -255,6 +324,7 @@ SEGMENT_DOWNLOAD_MARGIN = 1
 # ---------------------------------------------------------------------------
 PREVIEW_FLAT_RESOLUTION_DEG = 0.16   # ~2 km per pixel at the equator
 PREVIEW_MAX_DIMENSION_PX = 900       # downscale the preview image for display
+PREVIEW_FILENAME_SUFFIX = "_quicklook"  # keeps Quick Look from overwriting real outputs
 PREVIEW_FLAT_FALLBACK_BOUNDS = (-60.0, 60.0, 80.0, 200.0)
 
 # ---------------------------------------------------------------------------
@@ -425,6 +495,15 @@ HIMAWARI_BUCKET_BY_SAT_ID = {
 RECENT_RUN_LIMIT = 50
 CUSTOM_PRESET_LIMIT = 25
 PREVIEW_MAX_BYTES = 100 * 1024 * 1024
+# Images larger than this many pixels are not decoded for the in-app preview
+# (a 22000x22000 full disk would otherwise allocate ~2 GB on the GUI thread).
+PREVIEW_MAX_PIXELS = 60_000_000
+# The GUI log widget keeps at most this many lines; older lines are trimmed.
+GUI_LOG_MAX_LINES = 4000
+# Max queue messages handled per 100 ms GUI tick (keeps the UI responsive).
+GUI_POLL_MAX_MESSAGES = 500
+# Debounce delay for the live "Setup Status" refresh while typing.
+GUI_SETUP_STATUS_DEBOUNCE_MS = 250
 OVERLAY_RESOLUTION = "l"
 OVERLAY_LEVEL = 1
 BUILT_IN_PRESETS = ("Balanced Single", "Fast IR Check", "Low-RAM Timelapse")
@@ -541,6 +620,7 @@ CUSTOM_COMPOSITE_BANDS = {
     "Sandwich (B03 + B13)": ("B03", "B13"),
     "B03 and B13 at night": ("B03", "B13"),
     "Heavy Rainfall Potential": ("B08", "B13", "B15"),
+    **himawari_composites.EXTRA_COMPOSITE_BANDS,
 }
 
 COMPOSITE_BANDS = {
@@ -569,6 +649,7 @@ DAY_ONLY_COMPOSITES = {
     "B04 (Near-IR)",
     "B05 (Snow/Ice Channel)",
     "B06 (Cloud Particle Size)",
+    *himawari_composites.EXTRA_DAY_ONLY_PRODUCTS,
 }
 
 NIGHT_FALLBACK_MAP = {
@@ -577,6 +658,7 @@ NIGHT_FALLBACK_MAP = {
     "Natural Color RGB": "B13 (Infrared Window)",
     "Day Microphysics RGB": "Night Microphysics RGB",
     "Day Snow-Fog RGB": "Night Microphysics RGB",
+    "Day Cloud Phase Distinction RGB": "Night Microphysics RGB",
     "Day Convective Storm RGB": "Airmass RGB",
     "B01 (Blue Visible)": "B13 (Infrared Window)",
     "B02 (Green Visible)": "B13 (Infrared Window)",
@@ -592,6 +674,7 @@ CUSTOM_DATASET_NAMES = {
     "Sandwich (B03 + B13)": "custom_sandwich_b03_b13",
     "B03 and B13 at night": "custom_b03_b13_night",
     "Heavy Rainfall Potential": "custom_heavy_rainfall_potential",
+    **himawari_composites.EXTRA_CUSTOM_DATASET_NAMES,
 }
 
 CUSTOM_SATPY_MISSING_DATASET_FALLBACKS = {
@@ -765,6 +848,24 @@ class ProcessorConfig:
     overlay_theme: str = OVERLAY_THEME
     map_label_color: str = MAP_LABEL_COLOR
     night_boundary_color: str = NIGHT_BOUNDARY_COLOR
+    # When True (default) the satellite-layer presets may force their own look
+    # (see layer_defaults_config). The multi-style batch sets this False so each
+    # cell can pick its own projection. Only the standard layer remains, so this
+    # is effectively a no-op guard kept for API/config compatibility.
+    layer_style_presets: bool = True
+    add_typhoon_tracks: bool = ADD_TYPHOON_TRACKS
+    typhoon_track_color: str = TYPHOON_TRACK_COLOR
+    typhoon_data_source: str = TYPHOON_DATA_SOURCE
+    add_timestamp_hud: bool = ADD_TIMESTAMP_HUD
+    hud_tz_offset_hours: float = HUD_TZ_OFFSET_HOURS
+    hud_position: str = HUD_POSITION
+    ir_colormap: str = IR_COLORMAP
+    add_ir_colorbar: bool = ADD_IR_COLORBAR
+    image_quality: int = IMAGE_QUALITY
+    export_aspect_preset: str = EXPORT_ASPECT_PRESET
+    follow_typhoon: bool = FOLLOW_TYPHOON
+    follow_typhoon_span_deg: float = FOLLOW_TYPHOON_SPAN_DEG
+    max_temp_cache_gb: float = MAX_TEMP_CACHE_GB
 
 
 ProgressCallback = Callable[[str, int | None, int | None], None]
@@ -2034,14 +2135,26 @@ def fldk_scan_choices_from_listing(xml_text: str, sat_id: str | None = None) -> 
     return choices
 
 
+def _close_response(response: object) -> None:
+    close = getattr(response, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def fetch_s3_prefix_listing(prefix: str, timeout: int = 20, sat_id: str | None = None) -> str:
     response = requests.get(
         himawari_bucket_for_sat_id(sat_id),
         params={"list-type": "2", "prefix": prefix, "max-keys": "25"},
         timeout=timeout,
     )
-    response.raise_for_status()
-    return response.text
+    try:
+        response.raise_for_status()
+        return response.text
+    finally:
+        _close_response(response)
 
 
 def data_host_for_source(source: str | None) -> str:
@@ -2101,9 +2214,12 @@ def check_data_host_connectivity(source: str | None = None, timeout: float = 8.0
                 allow_redirects=True,
                 headers={"User-Agent": f"{APP_DISPLAY_NAME}/{APP_VERSION}"},
             )
-            http_ms = (time.perf_counter() - start) * 1000.0
-            http_status = int(response.status_code)
-            http_ok = True
+            try:
+                http_ms = (time.perf_counter() - start) * 1000.0
+                http_status = int(response.status_code)
+                http_ok = True
+            finally:
+                _close_response(response)
         except Exception as exc:
             http_ms = (time.perf_counter() - start) * 1000.0
             error = error or f"HTTP HEAD request failed: {exc}"
@@ -2355,21 +2471,54 @@ def import_local_hsd_segments(
             shown += f", ... plus {len(invalid_sources) - 5} more"
         raise FileNotFoundError(f"Local HSD import file(s) not found, empty, or not readable: {shown}")
     total = len(infos)
-    imported_paths: list[Path] = []
-    reused_paths: list[Path] = []
-    for idx, info in enumerate(infos, start=1):
-        check_cancel(cancel_event)
+    ordered_dests: list[Path] = []
+    compressed_pairs: list[tuple[Path, Path]] = []
+    plain_infos: list[tuple[LocalSegmentInfo, Path]] = []
+    for info in infos:
         destination = local_segment_destination(info, temp_dir)
-        emit_progress(progress, f"Importing {info.band} S{info.segment:02d}/{info.total_segments:02d}", idx - 1, total)
+        ordered_dests.append(destination)
         if info.compressed:
-            imported = decompress_local_bz2_file(info, destination, cancel_event=cancel_event)
+            compressed_pairs.append((info.source_path, destination))
         else:
-            imported = copy_local_dat_file(info, destination)
-        if imported:
-            imported_paths.append(destination)
-        else:
-            reused_paths.append(destination)
-        emit_progress(progress, f"Imported {idx}/{total} local file(s)", idx, total)
+            plain_infos.append((info, destination))
+
+    imported_by_dest: dict[Path, bool] = {}
+    completed = 0
+    if len(compressed_pairs) >= 2:
+        check_cancel(cancel_event)
+        emit_progress(progress, f"Decompressing {len(compressed_pairs)} local .bz2 segment(s) in parallel", 0, total)
+        for dest, imported in himawari_cache.parallel_decompress_bz2_files(
+            compressed_pairs,
+            cancel_event=cancel_event,
+        ):
+            imported_by_dest[dest] = imported
+            completed += 1
+        emit_progress(progress, f"Imported {completed}/{total} local file(s)", completed, total)
+    elif len(compressed_pairs) == 1:
+        info_single = next(i for i in infos if i.compressed)
+        dest_single = compressed_pairs[0][1]
+        check_cancel(cancel_event)
+        emit_progress(
+            progress,
+            f"Importing {info_single.band} S{info_single.segment:02d}/{info_single.total_segments:02d}",
+            completed,
+            total,
+        )
+        imported_by_dest[dest_single] = decompress_local_bz2_file(
+            info_single, dest_single, cancel_event=cancel_event
+        )
+        completed += 1
+        emit_progress(progress, f"Imported {completed}/{total} local file(s)", completed, total)
+
+    for info, destination in plain_infos:
+        check_cancel(cancel_event)
+        emit_progress(progress, f"Importing {info.band} S{info.segment:02d}/{info.total_segments:02d}", completed, total)
+        imported_by_dest[destination] = copy_local_dat_file(info, destination)
+        completed += 1
+        emit_progress(progress, f"Imported {completed}/{total} local file(s)", completed, total)
+
+    imported_paths = [dest for dest in ordered_dests if imported_by_dest.get(dest) is True]
+    reused_paths = [dest for dest in ordered_dests if imported_by_dest.get(dest) is False]
 
     bands = tuple(sorted({info.band for info in infos}))
     first = infos[0]
@@ -2706,7 +2855,7 @@ class ProgressEtaEstimator:
         if current_int <= 0 or current_int >= total_int or self._started_at is None:
             return None
         elapsed = max(0.0, now - self._started_at)
-        if elapsed < self.min_elapsed_seconds:
+        if elapsed <= 0.0 or elapsed < self.min_elapsed_seconds:
             return None
         seconds_per_unit = elapsed / float(current_int)
         # Exponentially smooth the per-unit rate so the displayed ETA settles
@@ -3538,6 +3687,14 @@ def build_custom_composite(
         dataset = create_day_snow_fog_rgb(scene["B03"], scene["B05"], scene["B13"])
         return dataset.attrs["name"], dataset
 
+    if composite_choice == "Day Cloud Phase Distinction RGB":
+        dataset = himawari_composites.create_day_cloud_phase_rgb(scene["B03"], scene["B05"], scene["B13"])
+        return dataset.attrs["name"], dataset
+
+    if composite_choice == "Volcanic Ash RGB":
+        dataset = himawari_composites.create_volcanic_ash_rgb(scene["B11"], scene["B13"], scene["B14"], scene["B15"])
+        return dataset.attrs["name"], dataset
+
     raise KeyError(f"Composite is not custom: {composite_choice}")
 
 
@@ -3664,21 +3821,10 @@ def normalized_map_view(value: str | None) -> str:
 
 
 def normalized_satellite_layer_mode(value: str | None) -> str:
-    raw_value = SATELLITE_LAYER_MODE if value is None else str(value)
-    normalized = raw_value.strip().lower().replace("-", "_").replace(" ", "_")
-    aliases = {
-        "normal": "standard",
-        "default": "standard",
-        "realtime": "live",
-        "real_time": "live",
-        "latest": "live",
-        "latest_himawari": "live",
-        "high_definition": "hd",
-        "high_def": "hd",
-        "zoom_earth": "hd",
-        "zoom_earth_style": "hd",
-    }
-    return aliases.get(normalized, normalized)
+    # The live/HD satellite layers were removed; only the standard layer remains.
+    # Any value (including legacy "live"/"hd"/"zoom_earth" from an old saved config
+    # or preset) collapses to "standard" so those files still load and run.
+    return "standard"
 
 
 def is_live_satellite_layer(config: ProcessorConfig) -> bool:
@@ -3715,28 +3861,13 @@ def satellite_layer_map_label_size(value: object) -> int:
 
 
 def layer_defaults_config(config: ProcessorConfig) -> ProcessorConfig:
+    # Only the standard satellite layer remains (live/HD were removed), so this
+    # is a normalization no-op: the user's Map View / Region / overlay choices
+    # are always preserved. Legacy "live"/"hd" values collapse to "standard".
     mode = normalized_satellite_layer_mode(config.satellite_layer_mode)
-    if mode == "standard":
-        if config.satellite_layer_mode == mode:
-            return config
-        return replace(config, satellite_layer_mode=mode)
-    if mode not in SATELLITE_LAYER_MODES:
+    if config.satellite_layer_mode == mode:
         return config
-    return replace(
-        config,
-        satellite_layer_mode=mode,
-        composite_choice="True Color Reproduction Image",
-        map_view="flat",
-        zoom_earth_style=True,
-        use_night_fallback=True,
-        night_fallback_mode="hybrid",
-        add_border_lines=True,
-        add_map_labels=True,
-        map_label_size=satellite_layer_map_label_size(config.map_label_size),
-        add_crosshair=False,
-        border_line_color=SATELLITE_LAYER_BORDER_COLOR,
-        border_line_width=satellite_layer_border_width(config.border_line_width),
-    )
+    return replace(config, satellite_layer_mode=mode)
 
 
 def build_preview_config(config: ProcessorConfig) -> ProcessorConfig:
@@ -3755,6 +3886,12 @@ def build_preview_config(config: ProcessorConfig) -> ProcessorConfig:
     else:
         min_lat, max_lat, min_lon, max_lon = PREVIEW_FLAT_FALLBACK_BOUNDS
     resolution = max(float(base.flat_resolution_deg), PREVIEW_FLAT_RESOLUTION_DEG)
+    # Give the preview its own filename. With the user's template unchanged the
+    # coarse preview resolved to the exact same path as a real flat-map render
+    # and silently overwrote a finished full-resolution image.
+    template = (base.output_template or OUTPUT_TEMPLATE).strip() or OUTPUT_TEMPLATE
+    if not template.endswith(PREVIEW_FILENAME_SUFFIX):
+        template = f"{template}{PREVIEW_FILENAME_SUFFIX}"
     return replace(
         base,
         mode="Single Image",
@@ -3765,6 +3902,7 @@ def build_preview_config(config: ProcessorConfig) -> ProcessorConfig:
         flat_max_lon=max_lon,
         flat_resolution_deg=resolution,
         image_format="png",
+        output_template=template,
         segment_aware_downloads=True,
         allow_quality_fallback=True,
         write_metadata_sidecar=False,
@@ -3903,14 +4041,19 @@ def flat_map_resolution_meters(resolution_deg: float) -> float:
     return finite_float(resolution_deg, "Flat map resolution") * WEB_MERCATOR_METERS_PER_DEGREE
 
 
+@functools.lru_cache(maxsize=4)
+def _web_mercator_transformer():
+    from pyproj import Transformer
+
+    return Transformer.from_crs("EPSG:4326", WEB_MERCATOR_PROJ4, always_xy=True)
+
+
 def web_mercator_extent(min_lat: float, max_lat: float, min_lon: float, max_lon: float) -> tuple[float, float, float, float]:
     min_lat = finite_float(min_lat, "Flat map min latitude")
     max_lat = finite_float(max_lat, "Flat map max latitude")
     min_lon = finite_float(min_lon, "Flat map min longitude")
     max_lon = finite_float(max_lon, "Flat map max longitude")
-    from pyproj import Transformer
-
-    transformer = Transformer.from_crs("EPSG:4326", WEB_MERCATOR_PROJ4, always_xy=True)
+    transformer = _web_mercator_transformer()
     left, bottom = transformer.transform(min_lon, min_lat)
     right, top = transformer.transform(max_lon, max_lat)
     return float(left), float(bottom), float(right), float(top)
@@ -3938,7 +4081,7 @@ def checked_flat_map_parameters(config: ProcessorConfig) -> tuple[float, float, 
     # Use the unrounded pixel count for the budget check so the per-axis
     # rounding in flat_map_shape does not push a budget-exact crop over the cap.
     height_f, width_f = flat_map_shape_pixels(min_lat, max_lat, min_lon, max_lon, resolution_deg)
-    if width_f <= 0 or height_f <= 0:
+    if width_f <= 0 or height_f <= 0 or int(round(width_f)) <= 0 or int(round(height_f)) <= 0:
         raise ValueError("Flat map bounds/resolution produce an empty output.")
     effective_budget = flat_map_pixel_budget(config)
     if width_f * height_f > effective_budget:
@@ -3950,12 +4093,13 @@ def checked_flat_map_parameters(config: ProcessorConfig) -> tuple[float, float, 
         )
         if adjusted and fitted > 0.0:
             fitted_height, fitted_width = flat_map_shape(min_lat, max_lat, min_lon, max_lon, fitted)
-            LOG.info(
-                "Flat map resolution coarsened from %.6g to %.6g deg/pixel "
-                "to fit the %s-pixel budget (%sx%s px).",
-                resolution_deg, fitted, f"{effective_budget:,}", fitted_width, fitted_height,
-            )
-            return min_lat, max_lat, min_lon, max_lon, fitted, fitted_height, fitted_width
+            if fitted_height * fitted_width <= effective_budget:
+                LOG.info(
+                    "Flat map resolution coarsened from %.6g to %.6g deg/pixel "
+                    "to fit the %s-pixel budget (%sx%s px).",
+                    resolution_deg, fitted, f"{effective_budget:,}", fitted_width, fitted_height,
+                )
+                return min_lat, max_lat, min_lon, max_lon, fitted, fitted_height, fitted_width
         raise ValueError(
             f"Flat map would be {int(round(width_f)):,}x{int(round(height_f)):,} pixels "
             f"({int(round(width_f * height_f)):,} pixels), exceeding the "
@@ -4053,8 +4197,12 @@ def _format_resolution_deg(deg: float) -> str:
 
 
 def output_quality_names() -> list[str]:
-    """Ordered display names for the flat-map quality presets."""
-    return [name for name, _deg in OUTPUT_QUALITY_LEVELS]
+    """Ordered display names for the flat-map quality presets, plus 'Custom'.
+
+    'Custom' is a valid choice (the CLI/TUI offer it for a manual deg/px), so it
+    is included even though it has no fixed resolution.
+    """
+    return [name for name, _deg in OUTPUT_QUALITY_LEVELS] + [CUSTOM_QUALITY_LABEL]
 
 
 def output_quality_resolution_deg(name: str | None) -> float | None:
@@ -4158,7 +4306,16 @@ def validate_timelapse_frame_size(area: AreaDefinition, config: ProcessorConfig)
 
 
 def output_behavior_for_config(config: ProcessorConfig, info: UrlInfo, start: datetime) -> str:
-    suffix = ".tif" if config.image_format.lower() in {"tif", "tiff", "geotiff"} else ".png"
+    req_fmt = str(config.image_format).lower()
+    if req_fmt in {"tif", "tiff", "geotiff"}:
+        req_suffix = ".tif"
+    elif req_fmt in {"jpg", "jpeg"}:
+        req_suffix = ".jpg"
+    elif req_fmt == "webp":
+        req_suffix = ".webp"
+    else:
+        req_suffix = ".png"
+    suffix = req_suffix
     if is_flat_map(config):
         area = flat_map_area(config)
         preview_name = output_filename(
@@ -4171,12 +4328,12 @@ def output_behavior_for_config(config: ProcessorConfig, info: UrlInfo, start: da
             config=config,
         )
         safe_name = enforce_safe_output_format(preview_name, area, config)
-        suffix = ".tif" if writer_for_output(safe_name) == "geotiff" else ".png"
+        suffix = ".tif" if writer_for_output(safe_name) == "geotiff" else req_suffix
         pixel_count = int(area.width) * int(area.height)
         note = f"flat target {area.width}x{area.height} px, {pixel_count:,} pixels"
     elif (
         info.area == "FLDK"
-        and suffix == ".png"
+        and suffix in {".png", ".jpg", ".webp"}
         and target_pixel_size_m(
             config.composite_choice,
             config.use_night_fallback,
@@ -4350,7 +4507,13 @@ def parse_rgb_color(value: str) -> tuple[int, int, int]:
 
 
 def functional_map_overlay_enabled(config: ProcessorConfig) -> bool:
-    return bool(config.add_border_lines or config.add_map_labels or config.add_night_boundary or config.add_crosshair)
+    return bool(
+        config.add_border_lines
+        or config.add_map_labels
+        or config.add_night_boundary
+        or config.add_crosshair
+        or getattr(config, "add_typhoon_tracks", False)
+    )
 
 
 def flat_map_visual_style_enabled(config: ProcessorConfig) -> bool:
@@ -4374,14 +4537,21 @@ def overlay_theme_colors(theme_name: str | None) -> dict[str, str] | None:
     return dict(palette)
 
 
+def _ir_colormap_active(config: ProcessorConfig, product: str) -> bool:
+    palette = himawari_colormaps.normalized_ir_colormap(getattr(config, "ir_colormap", IR_COLORMAP))
+    return palette != "none" and himawari_colormaps.is_ir_colormap_product(product, SINGLE_BAND_LABELS)
+
+
 def should_style_output(config: ProcessorConfig, product: str) -> bool:
     """Whether the saved image should be post-processed with overlays/styling.
 
     Flat maps get true-color styling and/or overlays. Native (full-disk) output
     is left as the raw satellite product, but now still receives any requested
-    map overlays (labels, crosshair, night boundary, coastlines) so labels are
-    no longer flat-map-only.
+    map overlays (labels, crosshair, night boundary, coastlines), IR colormaps,
+    and timestamp HUD watermarks.
     """
+    if getattr(config, "add_timestamp_hud", False) or _ir_colormap_active(config, product):
+        return True
     if is_flat_map(config):
         return flat_map_visual_style_enabled(config) or true_color_product(product)
     return functional_map_overlay_enabled(config)
@@ -4450,10 +4620,51 @@ def draw_text_with_halo(
     draw.multiline_text((x, y), text, font=font, fill=fill, align="center", anchor="mm", spacing=spacing)
 
 
+def overlay_render_scale(area) -> float:
+    """Resolution-aware multiplier for overlay line widths and label sizes.
+
+    The user's border width / label size are visual weights defined at
+    OVERLAY_REFERENCE_DIM pixels. On a much larger raster (e.g. the 22000 px native
+    full disk) a raw 1 px line or 16 px label is sub-pixel once the image is viewed
+    scaled down, which is why labels/borders looked "missing". Scaling by
+    max(width, height) / OVERLAY_REFERENCE_DIM keeps them visible at any output
+    size. Clamped to >= 1.0 so images at/under the reference are unchanged.
+    """
+    try:
+        longest = max(int(area.width), int(area.height))
+    except Exception:
+        return 1.0
+    if longest <= 0:
+        return 1.0
+    scale = longest / float(OVERLAY_REFERENCE_DIM)
+    return float(min(OVERLAY_MAX_RENDER_SCALE, max(1.0, scale)))
+
+
+def scaled_label_size(base_size: int, area) -> int:
+    """User label size scaled for the output resolution (see overlay_render_scale)."""
+    try:
+        base = validated_map_label_size(base_size)
+    except ValueError:
+        base = MAP_LABEL_SIZE
+    return max(MAP_LABEL_SIZE_MIN, int(round(base * overlay_render_scale(area))))
+
+
+def scaled_border_width(base_width: float, area) -> float:
+    """User border width scaled for the output resolution (see overlay_render_scale)."""
+    try:
+        base = positive_finite_float(base_width, "Border line width")
+    except ValueError:
+        base = BORDER_LINE_WIDTH
+    return float(base * overlay_render_scale(area))
+
+
 def map_label_font(size: int):
     from PIL import ImageFont
 
-    font_size = max(MAP_LABEL_SIZE_MIN, min(MAP_LABEL_SIZE_MAX, int(size)))
+    # The UI caps the *chosen* size at MAP_LABEL_SIZE_MAX, but the resolution-scaled
+    # size passed here can legitimately be much larger on a big raster, so only clamp
+    # to a sane absolute ceiling that the font engine can render.
+    font_size = max(MAP_LABEL_SIZE_MIN, min(4000, int(size)))
     font_candidates = (
         "arial.ttf",
         "Arial.ttf",
@@ -4482,10 +4693,9 @@ def draw_zoom_earth_labels(
     from PIL import ImageDraw, ImageFont
 
     draw = ImageDraw.Draw(image, "RGBA")
-    try:
-        size = validated_map_label_size(label_size)
-    except ValueError:
-        size = MAP_LABEL_SIZE
+    # Scale the chosen size for the output resolution so labels stay legible on a
+    # huge native full-disk raster (where a raw 16 px label would be sub-pixel).
+    size = scaled_label_size(label_size, area)
     font = map_label_font(size)
     halo_width = max(1, int(round(size / 7.0)))
     for label, lat, lon, kind in ZOOM_EARTH_LABEL_POINTS:
@@ -4498,6 +4708,498 @@ def draw_zoom_earth_labels(
             # Keep the land/water opacity difference but use the themed colour.
             fill = (*label_color, 235) if kind == "land" else (*label_color, 210)
         draw_text_with_halo(draw, point, label, font, fill, halo_width=halo_width)
+
+
+
+# ---------------------------------------------------------------------------
+# Typhoon / tropical-cyclone track overlay
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class TyphoonTrackPoint:
+    """A single fix (observed or forecast) on a tropical-cyclone track."""
+
+    time: datetime | None
+    lat: float
+    lon: float
+    wind_kt: float | None = None
+    pressure_hpa: float | None = None
+    category: str | None = None
+    forecast: bool = False
+
+
+@dataclass(frozen=True)
+class TyphoonTrack:
+    """A storm's full track: past fixes, the current fix, and forecast fixes."""
+
+    name: str
+    identifier: str
+    basin: str
+    points: tuple[TyphoonTrackPoint, ...]
+
+
+def _typhoon_parse_time(value: object) -> datetime | None:
+    """Parse a variety of timestamp encodings into an aware UTC datetime."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    if isinstance(value, (int, float)):
+        # Epoch seconds (GDACS and several feeds emit milliseconds).
+        seconds = float(value)
+        if seconds > 1.0e11:
+            seconds /= 1000.0
+        try:
+            return datetime.fromtimestamp(seconds, tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            return None
+    text = str(value).strip()
+    if not text:
+        return None
+    normalized = text.replace("Z", "+00:00")
+    for candidate in (normalized, text):
+        try:
+            parsed = datetime.fromisoformat(candidate)
+            return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+        except ValueError:
+            continue
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y%m%d%H%M", "%Y%m%d%H", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(text, fmt).replace(tzinfo=UTC)
+        except ValueError:
+            continue
+    return None
+
+
+def _typhoon_float(value: object) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if math.isfinite(result) else None
+
+
+def typhoon_intensity_color(wind_kt: float | None, category: str | None = None) -> tuple[int, int, int]:
+    """Pick a Saffir-Simpson-style marker colour from sustained wind (knots).
+
+    Falls back to a coarse category-name lookup when wind speed is unavailable,
+    and to the tropical-depression colour when nothing is known.
+    """
+    wind = _typhoon_float(wind_kt)
+    if wind is not None:
+        for threshold, hex_color in TYPHOON_INTENSITY_COLORS:
+            if wind >= threshold:
+                return parse_rgb_color(hex_color)
+    if category:
+        text = str(category).strip().lower()
+        keyword_colors = (
+            (("violent", "super"), "#c800ff"),
+            (("very strong", "cat 4", "category 4"), "#ff2b2b"),
+            (("cat 3", "category 3"), "#ff7f0e"),
+            (("cat 2", "category 2"), "#ffb000"),
+            (("typhoon", "hurricane", "cat 1", "category 1"), "#ffd21e"),
+            (("severe tropical storm", "sts"), "#4cd964"),
+            (("tropical storm", "ts"), "#34c7d6"),
+            (("depression", "td", "low", "remnant"), "#9aa7b4"),
+        )
+        for keywords, hex_color in keyword_colors:
+            if any(word in text for word in keywords):
+                return parse_rgb_color(hex_color)
+    return parse_rgb_color(TYPHOON_INTENSITY_COLORS[-1][1])
+
+
+def _typhoon_points_from_list(raw_points: object, forecast: bool) -> list[TyphoonTrackPoint]:
+    points: list[TyphoonTrackPoint] = []
+    if not isinstance(raw_points, list):
+        return points
+    for entry in raw_points:
+        if not isinstance(entry, dict):
+            continue
+        lat = _typhoon_float(entry.get("lat", entry.get("latitude")))
+        lon = _typhoon_float(entry.get("lon", entry.get("lng", entry.get("longitude"))))
+        if lat is None or lon is None:
+            continue
+        points.append(
+            TyphoonTrackPoint(
+                time=_typhoon_parse_time(entry.get("time", entry.get("timestamp", entry.get("date")))),
+                lat=lat,
+                lon=lon,
+                wind_kt=_typhoon_float(entry.get("wind_kt", entry.get("wind", entry.get("max_wind")))),
+                pressure_hpa=_typhoon_float(entry.get("pressure_hpa", entry.get("pressure", entry.get("mslp")))),
+                category=(str(entry.get("category")).strip() if entry.get("category") else None),
+                forecast=bool(entry.get("forecast", forecast)),
+            )
+        )
+    return points
+
+
+def _typhoon_track_from_storm(storm: dict) -> TyphoonTrack | None:
+    if not isinstance(storm, dict):
+        return None
+    points = _typhoon_points_from_list(storm.get("track", storm.get("past", storm.get("history"))), forecast=False)
+    points += _typhoon_points_from_list(storm.get("forecast", storm.get("forecast_track")), forecast=True)
+    if not points:
+        return None
+    points.sort(key=lambda pt: (pt.forecast, pt.time or datetime.min.replace(tzinfo=UTC)))
+    name = str(storm.get("name") or storm.get("storm_name") or storm.get("id") or "STORM").strip() or "STORM"
+    identifier = str(storm.get("id") or storm.get("identifier") or name).strip()
+    basin = str(storm.get("basin") or storm.get("region") or "").strip()
+    return TyphoonTrack(name=name, identifier=identifier, basin=basin, points=tuple(points))
+
+
+def _typhoon_tracks_from_geojson(payload: dict) -> list[TyphoonTrack]:
+    """Best-effort GeoJSON FeatureCollection parser (e.g. GDACS TC tracks).
+
+    Groups point features by storm name, treats LineString geometries as track
+    polylines, and tags features whose properties mark them as forecast.
+    """
+    features = payload.get("features")
+    if not isinstance(features, list):
+        return []
+    grouped: dict[str, dict[str, object]] = {}
+    for feature in features:
+        if not isinstance(feature, dict):
+            continue
+        props = feature.get("properties") if isinstance(feature.get("properties"), dict) else {}
+        geometry = feature.get("geometry") if isinstance(feature.get("geometry"), dict) else {}
+        name = str(
+            props.get("eventname")
+            or props.get("name")
+            or props.get("stormname")
+            or props.get("title")
+            or "STORM"
+        ).strip() or "STORM"
+        bucket = grouped.setdefault(name, {"points": [], "id": props.get("eventid") or name})
+        forecast = bool(
+            props.get("forecast")
+            or str(props.get("class", "")).lower().startswith("forecast")
+            or str(props.get("tracktype", "")).lower() == "forecast"
+        )
+        wind = _typhoon_float(props.get("wind") or props.get("windspeed") or props.get("usa_wind"))
+        pressure = _typhoon_float(props.get("pressure") or props.get("mslp"))
+        category = props.get("category") or props.get("class") or props.get("alertlevel")
+        when = _typhoon_parse_time(props.get("date") or props.get("time") or props.get("datetime"))
+        gtype = str(geometry.get("type", "")).lower()
+        coords = geometry.get("coordinates")
+        coord_list: list[tuple[float, float]] = []
+        if gtype == "point" and isinstance(coords, list) and len(coords) >= 2:
+            coord_list = [(coords[0], coords[1])]
+        elif gtype == "linestring" and isinstance(coords, list):
+            coord_list = [(pt[0], pt[1]) for pt in coords if isinstance(pt, list) and len(pt) >= 2]
+        for lon_raw, lat_raw in coord_list:
+            lon = _typhoon_float(lon_raw)
+            lat = _typhoon_float(lat_raw)
+            if lon is None or lat is None:
+                continue
+            bucket["points"].append(  # type: ignore[union-attr]
+                TyphoonTrackPoint(
+                    time=when,
+                    lat=lat,
+                    lon=lon,
+                    wind_kt=wind,
+                    pressure_hpa=pressure,
+                    category=(str(category).strip() if category else None),
+                    forecast=forecast,
+                )
+            )
+    tracks: list[TyphoonTrack] = []
+    for name, bucket in grouped.items():
+        points = list(bucket["points"])  # type: ignore[arg-type]
+        if not points:
+            continue
+        points.sort(key=lambda pt: (pt.forecast, pt.time or datetime.min.replace(tzinfo=UTC)))
+        tracks.append(
+            TyphoonTrack(
+                name=name,
+                identifier=str(bucket.get("id") or name),
+                basin="",
+                points=tuple(points),
+            )
+        )
+    return tracks
+
+
+def parse_typhoon_tracks(payload: object) -> list[TyphoonTrack]:
+    """Parse either the native ``{"storms": [...]}`` schema or a GeoJSON feed."""
+    if isinstance(payload, list):
+        payload = {"storms": payload}
+    if not isinstance(payload, dict):
+        return []
+    if payload.get("type") == "FeatureCollection" or "features" in payload:
+        tracks = _typhoon_tracks_from_geojson(payload)
+        if tracks:
+            return tracks
+    storms = payload.get("storms", payload.get("cyclones", payload.get("data")))
+    if not isinstance(storms, list):
+        return []
+    tracks = []
+    for storm in storms:
+        track = _typhoon_track_from_storm(storm)
+        if track is not None:
+            tracks.append(track)
+    return tracks
+
+
+def _load_typhoon_payload(source: str | None, project_dir: Path = PROJECT_DIR) -> object | None:
+    """Resolve the typhoon-data source into a parsed JSON payload.
+
+    Accepts a local file, a folder (uses the default filename inside it), an
+    http(s) URL, or the "auto"/empty sentinel (local file first, then the public
+    feed). Every failure is swallowed and logged so the overlay is best-effort.
+    """
+    raw = (source or "").strip()
+    default_file = project_dir / TYPHOON_TRACKS_FILENAME
+
+    def _read_json_file(path: Path) -> object | None:
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                return json.load(handle)
+        except Exception as exc:  # noqa: BLE001 - best effort overlay
+            LOG.warning("Could not read typhoon track file %s: %s", path, exc)
+            return None
+
+    def _fetch_json_url(url: str) -> object | None:
+        try:
+            response = requests.get(url, timeout=TYPHOON_REMOTE_TIMEOUT_SECONDS)
+            try:
+                response.raise_for_status()
+                return response.json()
+            finally:
+                _close_response(response)
+        except Exception as exc:  # noqa: BLE001 - network is optional
+            LOG.info("Typhoon track feed unavailable (%s): %s", url, exc)
+            return None
+
+    if raw and raw.lower() not in {"auto", "default"}:
+        if raw.lower().startswith(("http://", "https://")):
+            return _fetch_json_url(raw)
+        candidate = Path(raw).expanduser()
+        if candidate.is_dir():
+            candidate = candidate / TYPHOON_TRACKS_FILENAME
+        if candidate.is_file():
+            return _read_json_file(candidate)
+        LOG.warning("Typhoon data source %s not found; drawing no tracks.", raw)
+        return None
+
+    if default_file.is_file():
+        return _read_json_file(default_file)
+    return _fetch_json_url(TYPHOON_REMOTE_FEED_URL)
+
+
+def track_current_point_index(track: TyphoonTrack, scan_time: datetime, window_hours: float) -> int | None:
+    """Index of the observed fix closest to ``scan_time`` within ``window_hours``.
+
+    Untimed tracks fall back to the last observed (non-forecast) fix so a static
+    user-supplied track still draws a marker. Returns None when the storm has no
+    fix near the scan time (so stale storms are skipped).
+    """
+    if scan_time.tzinfo is None:
+        scan_time = scan_time.replace(tzinfo=UTC)
+    observed = [(idx, pt) for idx, pt in enumerate(track.points) if not pt.forecast]
+    timed = [(idx, pt) for idx, pt in observed if pt.time is not None]
+    if not timed:
+        if observed:
+            return observed[-1][0]
+        return len(track.points) - 1 if track.points else None
+    best_idx: int | None = None
+    best_delta = float("inf")
+    for idx, pt in timed:
+        delta = abs((pt.time - scan_time).total_seconds())
+        if delta < best_delta:
+            best_delta = delta
+            best_idx = idx
+    if best_idx is None or best_delta > window_hours * 3600.0:
+        return None
+    return best_idx
+
+
+def active_typhoon_tracks(
+    tracks: Iterable[TyphoonTrack],
+    scan_time: datetime,
+    window_hours: float = TYPHOON_MATCH_WINDOW_HOURS,
+) -> list[tuple[TyphoonTrack, int]]:
+    """Keep only storms with a fix near the scan time, paired with that index."""
+    active: list[tuple[TyphoonTrack, int]] = []
+    for track in tracks:
+        idx = track_current_point_index(track, scan_time, window_hours)
+        if idx is not None:
+            active.append((track, idx))
+    return active
+
+
+def load_typhoon_tracks_for_scan(
+    config: ProcessorConfig,
+    scan_time: datetime,
+    project_dir: Path = PROJECT_DIR,
+) -> list[tuple[TyphoonTrack, int]]:
+    """Load, parse and filter typhoon tracks for one scan (never raises)."""
+    try:
+        payload = _load_typhoon_payload(getattr(config, "typhoon_data_source", TYPHOON_DATA_SOURCE), project_dir)
+        if payload is None:
+            return []
+        tracks = parse_typhoon_tracks(payload)
+        return active_typhoon_tracks(tracks, scan_time)
+    except Exception as exc:  # noqa: BLE001 - overlay must never break a render
+        LOG.warning("Typhoon track overlay skipped (%s).", exc)
+        return []
+
+
+def _typhoon_marker_radius(label_size: int) -> float:
+    return max(4.0, float(label_size) * 0.55)
+
+
+def draw_typhoon_track(
+    draw,
+    area: AreaDefinition,
+    track: TyphoonTrack,
+    current_index: int,
+    font,
+    label_color: tuple[int, int, int],
+    label_size: int,
+) -> None:
+    """Draw one storm's past track, forecast track, current marker and label."""
+    projected: list[tuple[int, tuple[float, float]]] = []
+    for idx, point in enumerate(track.points):
+        pixel = lonlat_to_area_pixel(area, point.lon, point.lat)
+        if pixel is not None:
+            projected.append((idx, pixel))
+    if not projected:
+        return
+
+    halo = (0, 0, 0, 190)
+    past_line = (*label_color, 235)
+    forecast_line = (*label_color, 170)
+
+    def segments(kind: str) -> list[list[tuple[float, float]]]:
+        runs: list[list[tuple[float, float]]] = []
+        current: list[tuple[float, float]] = []
+        for idx, pixel in projected:
+            is_forecast = track.points[idx].forecast
+            include = (kind == "forecast") if is_forecast else (kind == "past")
+            # The current fix joins BOTH the past and forecast polylines so the
+            # track reads as one continuous line through the marker.
+            if idx == current_index:
+                include = True
+            if include:
+                current.append(pixel)
+            elif current:
+                runs.append(current)
+                current = []
+        if current:
+            runs.append(current)
+        return runs
+
+    line_width = max(1, int(round(label_size / 8.0)))
+    for run in segments("past"):
+        if len(run) >= 2:
+            draw.line(run, fill=past_line, width=line_width, joint="curve")
+    for run in segments("forecast"):
+        if len(run) < 2:
+            continue
+        # Manual dashed polyline for the forecast leg.
+        for start, end in zip(run[:-1], run[1:]):
+            _draw_dashed_segment(draw, start, end, forecast_line, line_width)
+
+    # Past observation dots.
+    dot_r = max(1.5, line_width * 1.3)
+    for idx, (px, py) in projected:
+        if idx == current_index:
+            continue
+        if track.points[idx].forecast:
+            draw.ellipse((px - dot_r, py - dot_r, px + dot_r, py + dot_r), outline=forecast_line, width=1)
+        else:
+            draw.ellipse((px - dot_r, py - dot_r, px + dot_r, py + dot_r), fill=past_line)
+
+    current_pixel = next((pixel for idx, pixel in projected if idx == current_index), None)
+    if current_pixel is None:
+        current_pixel = projected[-1][1]
+    cx, cy = current_pixel
+    current_point = track.points[current_index]
+    marker_color = typhoon_intensity_color(current_point.wind_kt, current_point.category)
+    radius = _typhoon_marker_radius(label_size)
+    # A filled disk with a bright ring reads as a cyclone marker at any size.
+    draw.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), fill=(*marker_color, 235), outline=halo, width=1)
+    ring = radius * 1.7
+    draw.ellipse((cx - ring, cy - ring, cx + ring, cy + ring), outline=(*marker_color, 205), width=max(1, line_width))
+
+    label_bits = [track.name.upper()]
+    if current_point.category:
+        label_bits.append(str(current_point.category))
+    elif current_point.wind_kt:
+        label_bits.append(f"{int(round(current_point.wind_kt))} kt")
+    label = "  ".join(label_bits)
+    offset = ring + max(4.0, label_size * 0.4)
+    draw_text_with_halo(
+        draw,
+        (cx, cy - offset),
+        label,
+        font,
+        (*label_color, 240),
+        halo=halo,
+        halo_width=max(1, int(round(label_size / 7.0))),
+    )
+
+
+def _draw_dashed_segment(draw, start, end, fill, width, dash: float = 9.0, gap: float = 6.0) -> None:
+    x0, y0 = start
+    x1, y1 = end
+    length = math.hypot(x1 - x0, y1 - y0)
+    if length <= 0:
+        return
+    ux, uy = (x1 - x0) / length, (y1 - y0) / length
+    position = 0.0
+    while position < length:
+        seg_end = min(position + dash, length)
+        draw.line(
+            [(x0 + ux * position, y0 + uy * position), (x0 + ux * seg_end, y0 + uy * seg_end)],
+            fill=fill,
+            width=width,
+        )
+        position += dash + gap
+
+
+def draw_typhoon_tracks(
+    image,
+    area: AreaDefinition,
+    config: ProcessorConfig,
+    scan_time: datetime,
+    project_dir: Path = PROJECT_DIR,
+    active: list[tuple[TyphoonTrack, int]] | None = None,
+) -> int:
+    """Draw all active storms onto ``image``; return how many were drawn.
+
+    Safe to call unconditionally: it loads its own data, does nothing when the
+    feature is disabled or no storm is near the scan time, and never raises.
+    """
+    from PIL import ImageDraw
+
+    if not getattr(config, "add_typhoon_tracks", False):
+        return 0
+    if active is None:
+        active = load_typhoon_tracks_for_scan(config, scan_time, project_dir)
+    if not active:
+        return 0
+    try:
+        label_color = parse_rgb_color(getattr(config, "typhoon_track_color", TYPHOON_TRACK_COLOR))
+    except ValueError:
+        label_color = parse_rgb_color(TYPHOON_TRACK_COLOR)
+    try:
+        label_size = validated_map_label_size(config.map_label_size)
+    except ValueError:
+        label_size = MAP_LABEL_SIZE
+    font = map_label_font(label_size)
+    draw = ImageDraw.Draw(image, "RGBA")
+    drawn = 0
+    for track, current_index in active:
+        try:
+            draw_typhoon_track(draw, area, track, current_index, font, label_color, label_size)
+            drawn += 1
+        except Exception as exc:  # noqa: BLE001 - one bad track must not abort the rest
+            LOG.warning("Could not draw typhoon track %s: %s", track.name, exc)
+    if drawn:
+        LOG.info("Drew %d typhoon track(s) on the map.", drawn)
+    return drawn
 
 
 def solar_declination_and_subsolar_lon(scan_time: datetime) -> tuple[float, float]:
@@ -4997,28 +5699,33 @@ def apply_direct_overlay_to_image_file(output_path: Path, area: AreaDefinition, 
             with Image.open(output_path) as image:
                 original_mode = image.mode
                 working = image.convert("RGBA")
-                color = tuple(overlay["color"])
-                width = float(overlay["width"])
-                resolution = str(overlay["resolution"])
-                writer.add_coastlines(
-                    working,
-                    area,
-                    resolution=resolution,
-                    level=int(overlay["level_coast"]),
-                    outline=color,
-                    width=width,
-                )
-                writer.add_borders(
-                    working,
-                    area,
-                    resolution=resolution,
-                    level=int(overlay["level_borders"]),
-                    outline=color,
-                    width=width,
-                )
-                if original_mode != "RGBA":
-                    working = working.convert(original_mode)
-                working.save(tmp_path)
+                try:
+                    color = tuple(overlay["color"])
+                    width = scaled_border_width(overlay["width"], area)
+                    resolution = str(overlay["resolution"])
+                    writer.add_coastlines(
+                        working,
+                        area,
+                        resolution=resolution,
+                        level=int(overlay["level_coast"]),
+                        outline=color,
+                        width=width,
+                    )
+                    writer.add_borders(
+                        working,
+                        area,
+                        resolution=resolution,
+                        level=int(overlay["level_borders"]),
+                        outline=color,
+                        width=width,
+                    )
+                    if original_mode != "RGBA":
+                        converted = working.convert(original_mode)
+                        working.close()
+                        working = converted
+                    working.save(tmp_path)
+                finally:
+                    working.close()
             tmp_path.replace(output_path)
         except Exception:
             try:
@@ -5061,7 +5768,7 @@ def direct_overlay_to_image(
 
     writer = direct_overlay_writer(str(overlay["coast_dir"]))
     color = tuple(overlay["color"])
-    width = float(overlay["width"])
+    width = scaled_border_width(overlay["width"], area)
     resolution = str(overlay["resolution"])
     target = image
     if opacity < 255 or valid_mask is not None:
@@ -5084,13 +5791,23 @@ def direct_overlay_to_image(
     )
     if target is image:
         return
-    apply_alpha_scale_and_mask(target, opacity, valid_mask)
-    if image.mode != "RGBA":
-        working = image.convert("RGBA")
-        working.alpha_composite(target)
-        image.paste(working.convert(image.mode))
-    else:
-        image.alpha_composite(target)
+    try:
+        apply_alpha_scale_and_mask(target, opacity, valid_mask)
+        if image.mode != "RGBA":
+            working = image.convert("RGBA")
+            try:
+                working.alpha_composite(target)
+                converted = working.convert(image.mode)
+                try:
+                    image.paste(converted)
+                finally:
+                    converted.close()
+            finally:
+                working.close()
+        else:
+            image.alpha_composite(target)
+    finally:
+        target.close()
 
 
 def normalize_validity_mask(mask: np.ndarray | None, width: int, height: int) -> np.ndarray | None:
@@ -5398,6 +6115,13 @@ def apply_flat_map_style_to_image(
 ):
     working = image.convert("RGBA")
     is_true_color = true_color_product(product)
+    ir_palette = himawari_colormaps.normalized_ir_colormap(getattr(config, "ir_colormap", IR_COLORMAP))
+    apply_ir_palette = ir_palette != "none" and himawari_colormaps.is_ir_colormap_product(product, SINGLE_BAND_LABELS)
+    if apply_ir_palette:
+        colored = himawari_colormaps.colorize_grayscale_image_ir(working, ir_palette, valid_mask=valid_mask)
+        if colored is not working:
+            working.close()
+            working = colored
     # Zoom Earth styling (synthetic basemap, translucent overlays) is a flat-map
     # concept only; native output is the raw product with overlays drawn on top.
     is_zoom_true_color = (not native) and config.zoom_earth_style and is_true_color
@@ -5425,12 +6149,13 @@ def apply_flat_map_style_to_image(
             else:
                 working = apply_faithful_true_color_enhancement(working)
                 cleanup_true_color_chroma_speckles(working, aggressive=True)
-        if is_zoom_true_color:
+        if config.zoom_earth_style:
             # Fill invalid pixels AFTER enhancement so the shadow lift / gamma /
-            # saturation do not brighten the off-disk fill. The basemap blend
-            # replaces them fully, so the fill only needs to cover the transition
-            # zone where the basemap alpha is between 0 and 1.
+            # saturation do not brighten the off-disk fill. Single-band Zoom Earth
+            # flat maps keep this dark-ocean fill; true-color Zoom Earth flat maps
+            # blend the synthetic basemap on top.
             fill_invalid_flat_map_pixels(working, valid_mask)
+        if is_zoom_true_color:
             composite_flat_map_basemap(working, area, valid_mask)
     try:
         direct_overlay_to_image(
@@ -5454,6 +6179,11 @@ def apply_flat_map_style_to_image(
         except Exception:
             label_color = None
         draw_zoom_earth_labels(working, area, config.map_label_size, label_color=label_color)
+    if getattr(config, "add_typhoon_tracks", False):
+        try:
+            draw_typhoon_tracks(working, area, config, scan_time)
+        except Exception as exc:  # noqa: BLE001 - overlay must not break a render
+            LOG.warning("Typhoon track overlay failed (%s). Continuing without it.", exc)
     if config.add_crosshair:
         draw_crosshair(
             working,
@@ -5462,6 +6192,29 @@ def apply_flat_map_style_to_image(
             config.crosshair_color,
             opacity_scale=FLAT_MAP_ZOOM_CROSSHAIR_OPACITY_SCALE if is_zoom_true_color else 1.0,
         )
+    if apply_ir_palette and getattr(config, "add_ir_colorbar", False):
+        try:
+            himawari_colormaps.draw_ir_colorbar_legend(
+                working,
+                ir_palette,
+                label_size=config.map_label_size,
+                font_loader=map_label_font,
+            )
+        except Exception as exc:  # noqa: BLE001 - colorbar must never break a render
+            LOG.warning("IR colorbar legend skipped (%s).", exc)
+    if getattr(config, "add_timestamp_hud", False):
+        try:
+            himawari_hud.draw_timestamp_hud(
+                working,
+                scan_time=scan_time,
+                product=product,
+                sat_id=sat_id_from_himawari_source(getattr(config, "user_url", USER_URL)),
+                tz_offset_hours=float(getattr(config, "hud_tz_offset_hours", HUD_TZ_OFFSET_HOURS)),
+                position=getattr(config, "hud_position", HUD_POSITION),
+                font_loader=map_label_font,
+            )
+        except Exception as exc:  # noqa: BLE001 - HUD overlay must never break a render
+            LOG.warning("Timestamp HUD overlay skipped (%s).", exc)
     return working
 
 
@@ -5495,9 +6248,20 @@ def style_flat_map_raster_file(
                     valid_mask=image_valid_mask,
                     native=native,
                 )
-                if original_mode != "RGBA":
-                    working = working.convert(original_mode)
-                working.save(tmp_path)
+                del image_valid_mask
+                try:
+                    target_mode = original_mode
+                    if original_mode in {"L", "LA"}:
+                        target_mode = "RGBA" if original_mode == "LA" else "RGB"
+                    if target_mode != "RGBA":
+                        converted = working.convert(target_mode)
+                        if working is not image:
+                            working.close()
+                        working = converted
+                    working.save(tmp_path)
+                finally:
+                    if working is not image:
+                        working.close()
             tmp_path.replace(output_path)
         except Exception:
             try:
@@ -5520,17 +6284,30 @@ def style_flat_map_raster_file(
                 rgb = src.read((1, 2, 3))
                 geotiff_valid_mask = valid_mask if valid_mask is not None else geotiff_validity_mask_from_dataset(src)
                 rgb = np.moveaxis(rgb, 0, -1).astype(np.uint8, copy=False)
-                working = apply_flat_map_style_to_image(
-                    Image.fromarray(rgb, mode="RGB"),
-                    area,
-                    config,
-                    scan_time,
-                    product,
-                    overlay_options=overlay_options,
-                    valid_mask=geotiff_valid_mask,
-                    native=native,
-                ).convert("RGB")
-                styled = np.moveaxis(np.asarray(working, dtype=np.uint8), -1, 0)
+                base_image = Image.fromarray(rgb, mode="RGB")
+                try:
+                    styled_image = apply_flat_map_style_to_image(
+                        base_image,
+                        area,
+                        config,
+                        scan_time,
+                        product,
+                        overlay_options=overlay_options,
+                        valid_mask=geotiff_valid_mask,
+                        native=native,
+                    )
+                finally:
+                    base_image.close()
+                    del rgb, geotiff_valid_mask
+                try:
+                    working = styled_image.convert("RGB") if styled_image.mode != "RGB" else styled_image
+                    try:
+                        styled = np.moveaxis(np.array(working, dtype=np.uint8, copy=True), -1, 0)
+                    finally:
+                        if working is not styled_image:
+                            working.close()
+                finally:
+                    styled_image.close()
             profile.update(
                 count=3,
                 dtype="uint8",
@@ -5656,12 +6433,14 @@ def stable_run_id(config: ProcessorConfig, info: UrlInfo, steps: list[datetime])
     return hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
 
 
-def timelapse_frame_dir(run_id: str, output_dir: Path = OUTPUT_DIR) -> Path:
-    return output_dir / "frames" / run_id
+def timelapse_frame_dir(run_id: str, output_dir: Path | None = None) -> Path:
+    resolved_dir = OUTPUT_DIR if output_dir is None else output_dir
+    return resolved_dir / "frames" / run_id
 
 
-def timelapse_manifest_path(run_id: str, output_dir: Path = OUTPUT_DIR) -> Path:
-    return output_dir / "manifests" / f"{run_id}.json"
+def timelapse_manifest_path(run_id: str, output_dir: Path | None = None) -> Path:
+    resolved_dir = OUTPUT_DIR if output_dir is None else output_dir
+    return resolved_dir / "manifests" / f"{run_id}.json"
 
 
 def frame_manifest_records(steps: list[datetime], frame_dir: Path, image_format: str) -> list[dict[str, object]]:
@@ -6699,6 +7478,11 @@ def save_custom_composite_output(
     emit_progress(progress, f"Saving {output_path.name}", None, None)
     if writer_for_output(output_path) == "geotiff" and is_rgb_dataarray(dataset):
         output_path = write_rgb_geotiff_low_ram(dataset, output_path, master_area)
+        # Drop the Dask/xarray scene graph before loading the raster back in
+        # for overlay styling so the two never coexist in RAM.
+        resampled.clear()
+        dataset = None
+        gc.collect()
         output_path = apply_flat_map_visual_overlays(
             output_path,
             master_area,
@@ -6708,11 +7492,16 @@ def save_custom_composite_output(
             overlay_options=overlay_options,
             valid_mask=valid_mask,
         )
+        valid_mask = None
+        gc.collect()
         degenerate, reason = rgb_geotiff_is_degenerate(output_path)
         if degenerate:
             raise RuntimeError(f"GeoTIFF output is invalid after direct RGB write: {reason}.")
     elif output_path.suffix.lower() == ".png" and is_rgb_dataarray(dataset):
         output_path = write_rgb_png_low_ram(dataset, output_path)
+        resampled.clear()
+        dataset = None
+        gc.collect()
         if not is_flat_map(config):
             output_path = apply_direct_overlay_to_image_file(output_path, master_area, overlay_options)
         output_path = apply_flat_map_visual_overlays(
@@ -6724,6 +7513,8 @@ def save_custom_composite_output(
             overlay_options=overlay_options,
             valid_mask=valid_mask,
         )
+        valid_mask = None
+        gc.collect()
     else:
         output_path = save_dataset_with_optional_overlay(
             resampled,
@@ -6742,6 +7533,9 @@ def save_custom_composite_output(
                 degenerate, retry_reason = rgb_geotiff_is_degenerate(output_path)
                 if degenerate:
                     raise RuntimeError(f"GeoTIFF output is invalid after retry: {retry_reason}.")
+        resampled.clear()
+        dataset = None
+        gc.collect()
         output_path = apply_flat_map_visual_overlays(
             output_path,
             master_area,
@@ -6751,6 +7545,8 @@ def save_custom_composite_output(
             overlay_options=overlay_options,
             valid_mask=valid_mask,
         )
+        valid_mask = None
+        gc.collect()
     log_memory("after save", config)
     return output_path
 
@@ -6969,6 +7765,20 @@ def write_output_sidecar(
         LOG.warning("Could not write metadata sidecar for %s (%s).", output_path.name, exc)
 
 
+def _finalize_frame_export(output_path: Path, config: ProcessorConfig) -> Path:
+    """Convert PNG -> JPG/WebP and/or fit to aspect preset when requested."""
+    try:
+        return himawari_export.finalize_raster_export(
+            output_path,
+            target_format=getattr(config, "image_format", IMAGE_FORMAT),
+            quality=int(getattr(config, "image_quality", IMAGE_QUALITY)),
+            aspect_preset=getattr(config, "export_aspect_preset", EXPORT_ASPECT_PRESET),
+        )
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning("Post-export format/aspect step skipped (%s); keeping %s.", exc, output_path.name)
+        return output_path
+
+
 def process_frame(
     dt: datetime,
     info: UrlInfo,
@@ -7000,6 +7810,7 @@ def process_frame(
     frame_dir = tasks[0].destination.parent if tasks else TEMP_DIR
     local_files: list[Path] = []
     scene: Scene | None = None
+    resampled: object = None
     frame_succeeded = False
 
     LOG.info("[%s/%s] Processing %s", frame_idx + 1, total_frames, dt.strftime("%Y%m%d_%H%M"))
@@ -7102,6 +7913,7 @@ def process_frame(
                 progress=progress,
                 cancel_event=cancel_event,
             )
+            output_path = _finalize_frame_export(output_path, config)
             log_memory("after save", config)
             frame_succeeded = True
             return output_path
@@ -7126,6 +7938,7 @@ def process_frame(
                         progress=progress,
                         cancel_event=cancel_event,
                     )
+                    output_path = _finalize_frame_export(output_path, config)
                     frame_succeeded = True
                     return output_path
                 if (
@@ -7189,6 +8002,7 @@ def process_frame(
                     )
                 else:
                     raise
+            output_path = _finalize_frame_export(output_path, config)
             log_memory("after save", config)
             frame_succeeded = True
             return output_path
@@ -7205,6 +8019,7 @@ def process_frame(
             progress=progress,
             cancel_event=cancel_event,
         )
+        output_path = _finalize_frame_export(output_path, config)
         frame_succeeded = True
         return output_path
     except ProcessingCancelled:
@@ -7221,6 +8036,7 @@ def process_frame(
                     write_output_sidecar(output_path, config, info, dt, master_area, active)
             except Exception as exc:
                 LOG.debug("Sidecar metadata step skipped (%s).", exc)
+        resampled = None
         scene = None
         cleanup_partial_downloads(frame_dir)
         gc.collect()
@@ -7260,14 +8076,23 @@ def assemble_timelapse(
             with imageio.get_writer(tmp_output, fps=config.fps, codec="libx264", quality=8) as writer:
                 for idx, path in enumerate(paths, start=1):
                     check_cancel(cancel_event)
-                    writer.append_data(imageio.imread(path))
+                    frame = imageio.imread(path)
+                    writer.append_data(frame)
+                    del frame
+                    if idx % 16 == 0:
+                        gc.collect()
                     emit_progress(progress, f"Added frame {idx}/{len(paths)}", idx, len(paths))
         else:
             with imageio.get_writer(tmp_output, mode="I", duration=int(1000 / config.fps), loop=0) as writer:
                 for idx, path in enumerate(paths, start=1):
                     check_cancel(cancel_event)
-                    writer.append_data(imageio.imread(path))
+                    frame = imageio.imread(path)
+                    writer.append_data(frame)
+                    del frame
+                    if idx % 16 == 0:
+                        gc.collect()
                     emit_progress(progress, f"Added frame {idx}/{len(paths)}", idx, len(paths))
+        gc.collect()
         tmp_output.replace(output)
     except Exception:
         try:
@@ -7308,8 +8133,41 @@ def validate_configuration(config: ProcessorConfig | None = None) -> None:
     if config.download_workers > 4:
         LOG.warning("DOWNLOAD_WORKERS=%s requested; capped to 4.", config.download_workers)
     image_format = str(config.image_format).lower()
-    if image_format not in {"png", "tif", "tiff", "geotiff"}:
-        raise ValueError('IMAGE_FORMAT must be "png" or "tif".')
+    if image_format not in {"png", "tif", "tiff", "geotiff", "jpg", "jpeg", "webp"}:
+        raise ValueError('IMAGE_FORMAT must be "png", "jpg", "webp", or "tif".')
+    try:
+        quality_val = int(getattr(config, "image_quality", IMAGE_QUALITY))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Image quality must be an integer between 50 and 100.") from exc
+    if not (50 <= quality_val <= 100):
+        raise ValueError("Image quality must be between 50 and 100.")
+    ir_palette_raw = str(getattr(config, "ir_colormap", IR_COLORMAP) or "none").strip().lower().replace("-", "_").replace(" ", "_")
+    if ir_palette_raw not in IR_COLORMAPS:
+        raise ValueError(f"IR colormap must be one of: {', '.join(IR_COLORMAPS)}.")
+    hud_pos_raw = str(getattr(config, "hud_position", HUD_POSITION) or "bottom-left").strip().lower().replace("_", "-").replace(" ", "-")
+    if hud_pos_raw not in HUD_POSITIONS:
+        raise ValueError(f"HUD position must be one of: {', '.join(HUD_POSITIONS)}.")
+    try:
+        tz_off = float(getattr(config, "hud_tz_offset_hours", HUD_TZ_OFFSET_HOURS))
+        if not math.isfinite(tz_off) or abs(tz_off) > 14.0:
+            raise ValueError("HUD timezone offset must be between -14 and +14 hours.")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("HUD timezone offset must be between -14 and +14 hours.") from exc
+    aspect_preset = getattr(config, "export_aspect_preset", EXPORT_ASPECT_PRESET)
+    if aspect_preset not in EXPORT_ASPECT_PRESETS:
+        raise ValueError(f"Export aspect preset must be one of: {', '.join(EXPORT_ASPECT_ORDER)}.")
+    try:
+        span_deg = float(getattr(config, "follow_typhoon_span_deg", FOLLOW_TYPHOON_SPAN_DEG))
+        if not math.isfinite(span_deg) or span_deg < 2.0 or span_deg > 55.0:
+            raise ValueError("Storm follow span must be between 2 and 55 degrees.")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Storm follow span must be between 2 and 55 degrees.") from exc
+    try:
+        max_cache_gb = float(getattr(config, "max_temp_cache_gb", MAX_TEMP_CACHE_GB))
+        if not math.isfinite(max_cache_gb) or max_cache_gb < 0.0:
+            raise ValueError("Max temp cache size (GiB) must be 0 or greater.")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Max temp cache size (GiB) must be 0 or greater.") from exc
     validate_output_template(config.output_template)
     if str(config.timelapse_format).lower() not in {"gif", "mp4"}:
         raise ValueError('TIMELAPSE_FORMAT must be "gif" or "mp4".')
@@ -7345,6 +8203,11 @@ def validate_configuration(config: ProcessorConfig | None = None) -> None:
             parse_rgb_color(getattr(config, "night_boundary_color", NIGHT_BOUNDARY_COLOR))
         except ValueError as exc:
             raise ValueError("Night boundary color must be a name, #RRGGBB, or R,G,B values.") from exc
+    if getattr(config, "add_typhoon_tracks", False):
+        try:
+            parse_rgb_color(getattr(config, "typhoon_track_color", TYPHOON_TRACK_COLOR))
+        except ValueError as exc:
+            raise ValueError("Typhoon track color must be a name, #RRGGBB, or R,G,B values.") from exc
     theme = getattr(config, "overlay_theme", OVERLAY_THEME)
     if theme not in OVERLAY_THEME_ORDER:
         raise ValueError(f"Overlay theme must be one of: {', '.join(OVERLAY_THEME_ORDER)}.")
@@ -7352,6 +8215,10 @@ def validate_configuration(config: ProcessorConfig | None = None) -> None:
         raise ValueError(
             "Zoom Earth-style flat-map styling requires flat map output. Turn it off to render the "
             "native full-disk view (labels, borders, night boundary and crosshair still work on native)."
+        )
+    if getattr(config, "follow_typhoon", False) and not is_flat_map(config):
+        raise ValueError(
+            "Storm-following crop mode requires flat map output. Switch Map View to 'flat' or turn off Follow Typhoon."
         )
 
 
@@ -7449,7 +8316,12 @@ def build_run_summary(config: ProcessorConfig) -> RunSummary:
     if config.use_night_fallback and uses_hybrid_night_fallback(config.composite_choice, config.night_fallback_mode):
         warnings.append("Hybrid night fallback fills the dark side with B13 infrared while keeping sunlit true color.")
     if is_flat_map(config):
-        warnings.append("Web Mercator flat map output uses nearest-neighbor reprojection and a bounded regional extent.")
+        interp_label = (
+            "bilinear"
+            if str(getattr(config, "flat_map_interpolation", FLAT_MAP_INTERPOLATION)).lower() == "bilinear"
+            else "nearest-neighbor"
+        )
+        warnings.append(f"Web Mercator flat map output uses {interp_label} reprojection and a bounded regional extent.")
         if selected_segments is not None and segments_per_frame < all_segments_per_frame:
             warnings.append(
                 f"Segment-aware download will fetch {segments_per_frame} of {all_segments_per_frame} "
@@ -7481,7 +8353,15 @@ def build_run_summary(config: ProcessorConfig) -> RunSummary:
     )
 
 
-def preflight_run(config: ProcessorConfig, output_dir: Path = OUTPUT_DIR, temp_dir: Path = TEMP_DIR) -> PreflightResult:
+def preflight_run(
+    config: ProcessorConfig,
+    output_dir: Path | None = None,
+    temp_dir: Path | None = None,
+) -> PreflightResult:
+    if output_dir is None:
+        output_dir = OUTPUT_DIR
+    if temp_dir is None:
+        temp_dir = TEMP_DIR
     config = layer_defaults_config(config)
     warnings: list[str] = []
     errors = setup_configuration_errors(config)
@@ -7620,11 +8500,13 @@ def serialize_gui_settings(config: ProcessorConfig, output_dir: Path, temp_dir: 
 
 def save_gui_settings(
     config: ProcessorConfig,
-    output_dir: Path = OUTPUT_DIR,
-    temp_dir: Path = TEMP_DIR,
+    output_dir: Path | None = None,
+    temp_dir: Path | None = None,
     settings_path: Path = GUI_SETTINGS_FILE,
 ) -> None:
-    write_json_file(settings_path, serialize_gui_settings(config, output_dir, temp_dir))
+    resolved_out = OUTPUT_DIR if output_dir is None else output_dir
+    resolved_tmp = TEMP_DIR if temp_dir is None else temp_dir
+    write_json_file(settings_path, serialize_gui_settings(config, resolved_out, resolved_tmp))
 
 
 def _gpu_related_error(error: str) -> bool:
@@ -7680,7 +8562,7 @@ def load_gui_settings(settings_path: Path = GUI_SETTINGS_FILE) -> tuple[Processo
     temp_dir = Path(str(data.get("temp_dir") or TEMP_DIR)).expanduser().resolve()
     output_dir = migrate_default_cloud_sync_path(output_dir, "outputs", OUTPUT_DIR)
     temp_dir = migrate_default_cloud_sync_path(temp_dir, "temp", TEMP_DIR)
-    return config, output_dir, temp_dir
+    return layer_defaults_config(config), output_dir, temp_dir
 
 
 def config_from_mapping(raw_config: object) -> ProcessorConfig | None:
@@ -7691,8 +8573,15 @@ def config_from_mapping(raw_config: object) -> ProcessorConfig | None:
         if key in processor_config_field_names():
             values[key] = value
     try:
-        config = ProcessorConfig(**values)
-        if setup_configuration_errors(config):
+        config = layer_defaults_config(ProcessorConfig(**values))
+        errors = setup_configuration_errors(config)
+        if errors:
+            if all(_gpu_related_error(err) for err in errors):
+                retried = _config_after_disabling_gpu(values)
+                if retried is not None:
+                    retried = layer_defaults_config(retried)
+                    if not setup_configuration_errors(retried):
+                        return retried
             return None
     except Exception:
         return None
@@ -7788,11 +8677,14 @@ def safe_log_timestamp(value: str) -> str:
     return re.sub(r"[^0-9A-Za-z]+", "_", value).strip("_") or "run"
 
 
-def run_log_path(started_at_utc: str, config: ProcessorConfig, log_dir: Path = LOG_DIR) -> Path:
-    return log_dir / f"{safe_log_timestamp(started_at_utc)}_{run_record_id(started_at_utc, config)}.log"
+def run_log_path(started_at_utc: str, config: ProcessorConfig, log_dir: Path | None = None) -> Path:
+    resolved_log_dir = LOG_DIR if log_dir is None else log_dir
+    return resolved_log_dir / f"{safe_log_timestamp(started_at_utc)}_{run_record_id(started_at_utc, config)}.log"
 
 
 def add_run_file_log_handler(log_path: Path) -> logging.Handler:
+    if LOG.level == logging.NOTSET or LOG.level > logging.INFO:
+        LOG.setLevel(logging.INFO)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     handler = logging.FileHandler(log_path, encoding="utf-8")
     handler.setLevel(logging.INFO)
@@ -7819,7 +8711,8 @@ def recent_run_source(config: ProcessorConfig) -> str:
         return config.user_url.strip() or "Unknown source"
 
 
-def recent_run_manifest_path(config: ProcessorConfig, output_dir: Path = OUTPUT_DIR) -> tuple[str, str]:
+def recent_run_manifest_path(config: ProcessorConfig, output_dir: Path | None = None) -> tuple[str, str]:
+    resolved_out = OUTPUT_DIR if output_dir is None else output_dir
     if config.mode != "Timelapse":
         return "", ""
     try:
@@ -7827,7 +8720,7 @@ def recent_run_manifest_path(config: ProcessorConfig, output_dir: Path = OUTPUT_
         start = datetime.strptime(info.timestamp, "%Y%m%d_%H%M")
         steps = frame_datetimes(start, config.mode, config.hours_back, config.interval_minutes)
         run_id = stable_run_id(config, info, steps)
-        return str(timelapse_manifest_path(run_id, output_dir)), str(timelapse_frame_dir(run_id, output_dir))
+        return str(timelapse_manifest_path(run_id, resolved_out)), str(timelapse_frame_dir(run_id, resolved_out))
     except Exception:
         return "", ""
 
@@ -7840,10 +8733,10 @@ def build_recent_run_record(
     outputs: Iterable[Path] | None = None,
     error: str = "",
     log_path: Path | str | None = None,
-    output_dir: Path = OUTPUT_DIR,
+    output_dir: Path | None = None,
 ) -> RecentRunRecord:
     completed = completed_at_utc or utc_timestamp()
-    manifest_path, frame_dir = recent_run_manifest_path(config, output_dir)
+    manifest_path, frame_dir = recent_run_manifest_path(config, OUTPUT_DIR if output_dir is None else output_dir)
     return RecentRunRecord(
         run_id=run_record_id(started_at_utc, config),
         status=status,
@@ -7992,7 +8885,7 @@ def safe_preview_metadata(path: Path, max_bytes: int = PREVIEW_MAX_BYTES) -> Out
         return OutputPreview(path, True, False, "GeoTIFF preview is metadata-only to avoid high memory use.", size)
     if suffix == ".mp4":
         return OutputPreview(path, True, False, "MP4 preview is metadata-only.", size)
-    if suffix not in {".png", ".jpg", ".jpeg", ".gif"}:
+    if suffix not in {".png", ".jpg", ".jpeg", ".gif", ".webp"}:
         return OutputPreview(path, True, False, "Preview is not supported for this file type.", size)
     if size > max_bytes:
         return OutputPreview(path, True, False, "File is too large for safe preview.", size)
@@ -8003,10 +8896,52 @@ def safe_preview_metadata(path: Path, max_bytes: int = PREVIEW_MAX_BYTES) -> Out
             dimensions = image.size
     except Exception as exc:
         return OutputPreview(path, True, False, f"Could not read preview metadata: {exc}", size)
+    # The compressed size says little about decoded RAM: a 22000x22000 PNG can
+    # be < 100 MB on disk yet need ~2 GB to decode. Check the pixel count too.
+    try:
+        pixel_count = int(dimensions[0]) * int(dimensions[1])
+    except Exception:  # noqa: BLE001
+        pixel_count = 0
+    if pixel_count > PREVIEW_MAX_PIXELS:
+        return OutputPreview(
+            path,
+            True,
+            False,
+            f"Image is too large for an in-app preview ({dimensions[0]} x {dimensions[1]} px); open it instead.",
+            size,
+            dimensions,
+        )
     return OutputPreview(path, True, True, "Preview available.", size, dimensions)
 
 
-def completion_message(outputs: Iterable[Path], config: ProcessorConfig, output_dir: Path = OUTPUT_DIR) -> str:
+def load_preview_thumbnail(path: Path, max_size: tuple[int, int]) -> tuple[object, tuple[int, int]]:
+    """Open an image and return ``(thumbnail, original_size)`` using little RAM.
+
+    Uses ``Image.draft`` (JPEG DCT scaling) when possible and refuses to decode
+    images above PREVIEW_MAX_PIXELS. The returned image is an independent copy;
+    the source file handle is closed before returning (important on Windows,
+    where an open handle blocks deleting/overwriting the file).
+    """
+    from PIL import Image
+
+    with Image.open(path) as opened:
+        original_size = opened.size
+        if original_size[0] * original_size[1] > PREVIEW_MAX_PIXELS:
+            raise ValueError(
+                f"image is {original_size[0]} x {original_size[1]} px, too large to preview safely"
+            )
+        try:
+            opened.draft("RGB", max_size)
+        except Exception:  # noqa: BLE001 - draft is a JPEG-only optimisation
+            pass
+        image = opened.convert("RGBA") if opened.mode not in {"RGB", "RGBA"} else opened.copy()
+    image.thumbnail(max_size, Image.LANCZOS)
+    return image, original_size
+
+
+def completion_message(outputs: Iterable[Path], config: ProcessorConfig, output_dir: Path | None = None) -> str:
+    if output_dir is None:
+        output_dir = OUTPUT_DIR
     output_list = list(outputs)
     lines = [f"Processing finished with {len(output_list)} output file(s)."]
     if output_list:
@@ -8026,7 +8961,9 @@ def completion_message(outputs: Iterable[Path], config: ProcessorConfig, output_
     return "\n".join(lines)
 
 
-def cancel_resume_message(config: ProcessorConfig, outputs: Iterable[Path], output_dir: Path = OUTPUT_DIR) -> str:
+def cancel_resume_message(config: ProcessorConfig, outputs: Iterable[Path], output_dir: Path | None = None) -> str:
+    if output_dir is None:
+        output_dir = OUTPUT_DIR
     output_list = list(outputs)
     if config.mode != "Timelapse":
         return "Processing canceled. No timelapse resume manifest is needed for single-image runs."
@@ -8103,8 +9040,12 @@ def run(
         config = resolve_live_satellite_url(config)
         setattr(run, "last_config", config)
         current_log_path = run_log_path(started_at_utc, config)
-        log_handler = add_run_file_log_handler(current_log_path)
-        setattr(run, "last_log_path", current_log_path)
+        try:
+            log_handler = add_run_file_log_handler(current_log_path)
+            setattr(run, "last_log_path", current_log_path)
+        except OSError as exc:
+            LOG.warning("Could not open run log file %s (%s); continuing without file log.", current_log_path, exc)
+            current_log_path = None
         LOG.info("App version: %s", APP_VERSION)
         LOG.info("Run log: %s", current_log_path)
         LOG.info("Settings: %s", json.dumps(config.__dict__, sort_keys=True, default=str))
@@ -8173,6 +9114,20 @@ def run(
         check_cancel(cancel_event)
         validate_runtime_dependencies(config, info, start, master_area)
 
+        follow_track = None
+        if getattr(config, "follow_typhoon", False) and is_flat_map(config):
+            active_storms = load_typhoon_tracks_for_scan(config, start)
+            chosen = himawari_storm.find_storm_for_center(active_storms)
+            if chosen is not None:
+                follow_track = chosen[0]
+                LOG.info(
+                    "Storm-following mode locked onto %s (half-span %.1f deg).",
+                    follow_track.name,
+                    float(getattr(config, "follow_typhoon_span_deg", FOLLOW_TYPHOON_SPAN_DEG)),
+                )
+            else:
+                LOG.info("Storm-following mode enabled, but no active typhoon track matched %s; using static bounds.", start)
+
         outputs: list[Path] = []
         for idx, dt in enumerate(steps):
             check_cancel(cancel_event)
@@ -8186,13 +9141,39 @@ def run(
                     if manifest_path is not None:
                         save_timelapse_manifest(manifest_path, manifest)
                     continue
+            frame_config = config
+            frame_area = master_area
+            if follow_track is not None:
+                pos = himawari_storm.interpolated_storm_position(follow_track, dt)
+                if pos is not None:
+                    f_min_lat, f_max_lat, f_min_lon, f_max_lon = himawari_storm.compute_storm_crop_bounds(
+                        pos[0],
+                        pos[1],
+                        half_span_deg=float(getattr(config, "follow_typhoon_span_deg", FOLLOW_TYPHOON_SPAN_DEG)),
+                    )
+                    frame_config = replace(
+                        config,
+                        flat_min_lat=f_min_lat,
+                        flat_max_lat=f_max_lat,
+                        flat_min_lon=f_min_lon,
+                        flat_max_lon=f_max_lon,
+                    )
+                    frame_area = AreaDefinition(
+                        "himawari_storm_follow_map",
+                        f"Storm Follow ({follow_track.name})",
+                        "webmerc",
+                        WEB_MERCATOR_PROJ4,
+                        master_area.width,
+                        master_area.height,
+                        web_mercator_extent(f_min_lat, f_max_lat, f_min_lon, f_max_lon),
+                    )
             result = process_frame(
                 dt,
                 info,
-                master_area,
+                frame_area,
                 idx,
                 len(steps),
-                config=config,
+                config=frame_config,
                 progress=progress,
                 cancel_event=cancel_event,
                 frame_output_dir=frame_dir,
@@ -8278,8 +9259,102 @@ def run(
         LOG.exception("Run failed")
         raise
     finally:
+        max_cache_gb = float(getattr(config, "max_temp_cache_gb", MAX_TEMP_CACHE_GB) or 0.0)
+        if max_cache_gb > 0:
+            try:
+                removed, freed = himawari_cache.prune_cache_to_budget(TEMP_DIR, max_cache_gb)
+                if removed:
+                    LOG.info(
+                        "Temp cache auto-pruned %s file(s) (%.1f MiB freed; budget %.2f GiB).",
+                        removed,
+                        freed / (1024**2),
+                        max_cache_gb,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                LOG.debug("Temp cache auto-prune skipped (%s).", exc)
         if log_handler is not None:
             remove_run_file_log_handler(log_handler)
+        gc.collect()
+
+
+def center_config_on_active_typhoon(
+    config: ProcessorConfig,
+    scan_time: datetime | None = None,
+    storm_query: str = "",
+    project_dir: Path = PROJECT_DIR,
+) -> tuple[ProcessorConfig, str]:
+    """Return a flat-map ``ProcessorConfig`` auto-cropped onto an active storm."""
+    if scan_time is None:
+        info = parse_url(config.user_url)
+        scan_time = datetime.strptime(info.timestamp, "%Y%m%d_%H%M")
+    active = load_typhoon_tracks_for_scan(config, scan_time, project_dir=project_dir)
+    chosen = himawari_storm.find_storm_for_center(active, storm_query=storm_query)
+    if chosen is None:
+        raise ValueError(
+            "No active tropical cyclone found near this scan time. "
+            "Check your typhoon data source or scan timestamp."
+        )
+    track, idx = chosen
+    pt = track.points[idx]
+    span = float(getattr(config, "follow_typhoon_span_deg", FOLLOW_TYPHOON_SPAN_DEG))
+    min_lat, max_lat, min_lon, max_lon = himawari_storm.compute_storm_crop_bounds(pt.lat, pt.lon, span)
+    updated = replace(
+        config,
+        map_view="flat",
+        flat_min_lat=min_lat,
+        flat_max_lat=max_lat,
+        flat_min_lon=min_lon,
+        flat_max_lon=max_lon,
+        add_typhoon_tracks=True,
+    )
+    wind_txt = f" ({int(round(pt.wind_kt))} kt)" if pt.wind_kt else ""
+    summary = (
+        f"Centered on {track.name}{wind_txt} at ({pt.lat:.1f}°, {himawari_storm.normalize_himawari_lon(pt.lon):.1f}°E) "
+        f"-> lat {min_lat:.1f}..{max_lat:.1f}, lon {min_lon:.1f}..{max_lon:.1f}"
+    )
+    return updated, summary
+
+
+def inspect_temp_cache(temp_dir: Path | None = None) -> himawari_cache.CacheStats:
+    return himawari_cache.inspect_cache(temp_dir or TEMP_DIR)
+
+
+def clear_temp_cache(temp_dir: Path | None = None) -> tuple[int, int]:
+    return himawari_cache.clear_cache(temp_dir or TEMP_DIR)
+
+
+def prune_temp_cache(max_gb: float, temp_dir: Path | None = None) -> tuple[int, int]:
+    return himawari_cache.prune_cache_to_budget(temp_dir or TEMP_DIR, max_gb)
+
+
+def run_watch_mode(
+    base_config: ProcessorConfig,
+    options: himawari_watch.WatchOptions | None = None,
+    progress: ProgressCallback | None = None,
+    cancel_event: threading.Event | None = None,
+) -> list[Path]:
+    return himawari_watch.run_watch_loop(
+        sys.modules[__name__],
+        base_config,
+        options=options,
+        progress=progress,
+        cancel_event=cancel_event,
+    )
+
+
+def run_batch_render(
+    base_config: ProcessorConfig,
+    jobs: list[himawari_batch.BatchJob],
+    progress: ProgressCallback | None = None,
+    cancel_event: threading.Event | None = None,
+) -> himawari_batch.BatchResult:
+    return himawari_batch.run_batch_queue(
+        sys.modules[__name__],
+        base_config,
+        jobs,
+        progress=progress,
+        cancel_event=cancel_event,
+    )
 
 
 class QueueLogHandler(logging.Handler):
@@ -8322,10 +9397,26 @@ class SetupStatus:
 # filename suffix so the three outputs never overwrite one another.
 # ---------------------------------------------------------------------------
 TRUE_COLOR_REPRODUCTION_PRODUCT = "True Color Reproduction Image"
-TRUE_COLOR_STYLE_SET: tuple[tuple[str, str, dict[str, object]], ...] = (
+# The three map projections/looks. Suffixes stay stable for downstream tooling.
+TRUE_COLOR_MAP_STYLES: tuple[tuple[str, str, dict[str, object]], ...] = (
     ("Native (round disk)", "native", {"map_view": "native", "zoom_earth_style": False}),
     ("Flat map (standard)", "flat_standard", {"map_view": "flat", "zoom_earth_style": False}),
     ("Flat map (Zoom Earth style)", "flat_zoomearth", {"map_view": "flat", "zoom_earth_style": True}),
+)
+# Only the standard satellite layer remains (live/HD were removed). Kept as a
+# single-item tuple so any downstream tooling that iterated layers still works.
+TRUE_COLOR_SATELLITE_LAYERS: tuple[tuple[str, str, dict[str, object]], ...] = (
+    ("Standard", "standard", {"satellite_layer_mode": "standard"}),
+)
+# 3-cell set: the standard layer in each of the three map styles. Each cell's
+# overrides carry the satellite layer so the batch is explicit about using it.
+TRUE_COLOR_STYLE_SET: tuple[tuple[str, str, dict[str, object]], ...] = tuple(
+    (
+        style_label,
+        style_suffix,
+        {"satellite_layer_mode": "standard", **style_overrides},
+    )
+    for style_label, style_suffix, style_overrides in TRUE_COLOR_MAP_STYLES
 )
 
 
@@ -8334,8 +9425,8 @@ def true_color_style_base_config(config: ProcessorConfig | None = None) -> Proce
 
     Forces the product to True Color Reproduction, a single image, and the
     standard satellite layer so each style's own map_view / zoom_earth_style
-    overrides are honored (the live/hd layers would otherwise force their own
-    flat + zoom look).
+    overrides are honored. layer_style_presets is disabled so the batch manages
+    projection/styling itself.
     """
     base = config or default_config()
     return replace(
@@ -8343,6 +9434,7 @@ def true_color_style_base_config(config: ProcessorConfig | None = None) -> Proce
         composite_choice=TRUE_COLOR_REPRODUCTION_PRODUCT,
         satellite_layer_mode="standard",
         mode="Single Image",
+        layer_style_presets=False,
     )
 
 
@@ -8379,6 +9471,7 @@ def run_true_color_style_set(
         variant = replace(base, output_template=f"{base.output_template}_{suffix}", **overrides)
         outputs = run(variant, progress=style_progress, cancel_event=cancel_event)
         all_outputs.extend(outputs)
+        gc.collect()
     if progress is not None:
         progress(f"All {total} true color styles complete", total, total)
     return all_outputs
@@ -8436,8 +9529,40 @@ def setup_configuration_errors(config: ProcessorConfig) -> list[str]:
         validate_dask_chunk_size(config.dask_chunk_size)
     except ValueError as exc:
         errors.append(str(exc))
-    if str(config.image_format).lower() not in {"png", "tif", "tiff", "geotiff"}:
-        errors.append('Image format must be "png" or "tif".')
+    if str(config.image_format).lower() not in {"png", "tif", "tiff", "geotiff", "jpg", "jpeg", "webp"}:
+        errors.append('Image format must be "png", "jpg", "webp", or "tif".')
+    try:
+        q_val = int(getattr(config, "image_quality", IMAGE_QUALITY))
+        if not (50 <= q_val <= 100):
+            errors.append("Image quality must be between 50 and 100.")
+    except (TypeError, ValueError):
+        errors.append("Image quality must be between 50 and 100.")
+    ir_pal = str(getattr(config, "ir_colormap", IR_COLORMAP) or "none").strip().lower().replace("-", "_").replace(" ", "_")
+    if ir_pal not in IR_COLORMAPS:
+        errors.append(f"IR colormap must be one of: {', '.join(IR_COLORMAPS)}.")
+    hud_pos = str(getattr(config, "hud_position", HUD_POSITION) or "bottom-left").strip().lower().replace("_", "-").replace(" ", "-")
+    if hud_pos not in HUD_POSITIONS:
+        errors.append(f"HUD position must be one of: {', '.join(HUD_POSITIONS)}.")
+    try:
+        tz_off = float(getattr(config, "hud_tz_offset_hours", HUD_TZ_OFFSET_HOURS))
+        if not math.isfinite(tz_off) or abs(tz_off) > 14.0:
+            errors.append("HUD timezone offset must be between -14 and +14 hours.")
+    except (TypeError, ValueError):
+        errors.append("HUD timezone offset must be between -14 and +14 hours.")
+    if getattr(config, "export_aspect_preset", EXPORT_ASPECT_PRESET) not in EXPORT_ASPECT_PRESETS:
+        errors.append(f"Export aspect preset must be one of: {', '.join(EXPORT_ASPECT_ORDER)}.")
+    try:
+        span_deg = float(getattr(config, "follow_typhoon_span_deg", FOLLOW_TYPHOON_SPAN_DEG))
+        if not math.isfinite(span_deg) or span_deg < 2.0 or span_deg > 55.0:
+            errors.append("Storm follow span must be between 2 and 55 degrees.")
+    except (TypeError, ValueError):
+        errors.append("Storm follow span must be between 2 and 55 degrees.")
+    try:
+        max_cache_gb = float(getattr(config, "max_temp_cache_gb", MAX_TEMP_CACHE_GB))
+        if not math.isfinite(max_cache_gb) or max_cache_gb < 0.0:
+            errors.append("Max temp cache size (GiB) must be 0 or greater.")
+    except (TypeError, ValueError):
+        errors.append("Max temp cache size (GiB) must be 0 or greater.")
     try:
         validate_output_template(config.output_template)
     except ValueError as exc:
@@ -8473,10 +9598,32 @@ def setup_configuration_errors(config: ProcessorConfig) -> list[str]:
         parse_rgb_color(config.crosshair_color)
     except ValueError:
         errors.append("Crosshair color must be a name, #RRGGBB, or R,G,B values.")
+    if config.add_map_labels:
+        try:
+            parse_rgb_color(getattr(config, "map_label_color", MAP_LABEL_COLOR))
+        except ValueError:
+            errors.append("Map label color must be a name, #RRGGBB, or R,G,B values.")
+    if config.add_night_boundary:
+        try:
+            parse_rgb_color(getattr(config, "night_boundary_color", NIGHT_BOUNDARY_COLOR))
+        except ValueError:
+            errors.append("Night boundary color must be a name, #RRGGBB, or R,G,B values.")
+    if getattr(config, "add_typhoon_tracks", False):
+        try:
+            parse_rgb_color(getattr(config, "typhoon_track_color", TYPHOON_TRACK_COLOR))
+        except ValueError:
+            errors.append("Typhoon track color must be a name, #RRGGBB, or R,G,B values.")
+    theme = getattr(config, "overlay_theme", OVERLAY_THEME)
+    if theme not in OVERLAY_THEME_ORDER:
+        errors.append(f"Overlay theme must be one of: {', '.join(OVERLAY_THEME_ORDER)}.")
     if config.zoom_earth_style and not is_flat_map(config):
         errors.append(
             "Zoom Earth-style flat-map styling requires flat map output. Turn it off to use the native "
             "full-disk view (labels/borders/night boundary/crosshair still work on native)."
+        )
+    if getattr(config, "follow_typhoon", False) and not is_flat_map(config):
+        errors.append(
+            "Storm-following crop mode requires flat map output. Switch Map View to 'flat' or turn off Follow Typhoon."
         )
     if config.gpu_acceleration:
         status = gpu_support_status()
@@ -8492,9 +9639,13 @@ def setup_configuration_errors(config: ProcessorConfig) -> list[str]:
 
 def build_setup_status(
     config: ProcessorConfig,
-    output_dir: Path = OUTPUT_DIR,
-    temp_dir: Path = TEMP_DIR,
+    output_dir: Path | None = None,
+    temp_dir: Path | None = None,
 ) -> SetupStatus:
+    if output_dir is None:
+        output_dir = OUTPUT_DIR
+    if temp_dir is None:
+        temp_dir = TEMP_DIR
     config = layer_defaults_config(config)
     details: list[str] = []
     warnings: list[str] = []
@@ -8581,8 +9732,13 @@ def build_setup_status(
                 f"{min_lon:g}..{max_lon:g} lon, "
                 f"{width}x{height} px"
             )
+            interp_label = (
+                "bilinear"
+                if str(getattr(config, "flat_map_interpolation", FLAT_MAP_INTERPOLATION)).lower() == "bilinear"
+                else "nearest-neighbor"
+            )
             warnings.append(
-                "Web Mercator flat map output uses nearest-neighbor reprojection and may be slower than native disk output."
+                f"Web Mercator flat map output uses {interp_label} reprojection and may be slower than native disk output."
             )
             if config.zoom_earth_style:
                 details.append("Flat-map style: Zoom Earth-like satellite styling enabled")
@@ -8771,6 +9927,561 @@ def perform_self_update(
         }
 
 
+# ----------------------------------------------------------------------
+# GUI theme (shared by the full GUI and the Simple GUI)
+# ----------------------------------------------------------------------
+if sys.platform == "win32":
+    UI_FONT_FAMILY = "Segoe UI"
+    UI_MONO_FAMILY = "Cascadia Mono"
+elif sys.platform == "darwin":
+    UI_FONT_FAMILY = "Helvetica Neue"
+    UI_MONO_FAMILY = "Menlo"
+else:
+    UI_FONT_FAMILY = "DejaVu Sans"
+    UI_MONO_FAMILY = "DejaVu Sans Mono"
+
+UI_THEMES: dict[str, dict[str, str]] = {
+    "dark": {
+        "bg": "#0b1120",            # deep space slate canvas
+        "surface": "#131c31",       # elevated card surface
+        "surface_alt": "#1e293b",   # hover, inactive tabs, headings
+        "input_bg": "#0f172a",      # recessed input well inside cards
+        "border": "#223047",
+        "border_strong": "#334155",
+        "text": "#f1f5f9",
+        "muted": "#94a3b8",
+        "disabled": "#475569",
+        "accent": "#0ea5e9",        # Himawari ocean/sky cyan
+        "accent_hover": "#38bdf8",
+        "accent_pressed": "#0284c7",
+        "accent_soft": "#0c4a6e",
+        "accent_fg": "#ffffff",
+        "danger": "#e11d48",
+        "danger_hover": "#be123c",
+        "success": "#22c55e",
+        "success_soft": "#14532d",
+        "success_fg": "#86efac",
+        "warning": "#f59e0b",
+        "warning_soft": "#451a03",
+        "warning_fg": "#fcd34d",
+        "danger_soft": "#4c0519",
+        "danger_fg": "#fda4af",
+        "header_bg": "#070c17",
+        "header_accent": "#38bdf8",
+        "header_fg": "#f8fafc",
+        "header_muted": "#94a3b8",
+        "header_btn_bg": "#162033",
+        "header_btn_hover": "#233046",
+        "header_btn_border": "#2b3b55",
+        "log_bg": "#060a14",
+        "log_fg": "#dbe4f0",
+        "log_muted": "#64748b",
+        "log_ok": "#34d399",
+        "log_warn": "#fbbf24",
+        "log_err": "#fb7185",
+        "log_accent": "#38bdf8",
+        "tooltip_bg": "#1e293b",
+        "tooltip_fg": "#f8fafc",
+    },
+    "light": {
+        "bg": "#eef2f7",            # cool daylight slate canvas
+        "surface": "#ffffff",       # elevated pure white card
+        "surface_alt": "#e2e8f0",   # hover, inactive tabs, headings
+        "input_bg": "#f8fafc",      # subtly recessed input well
+        "border": "#d5dde8",
+        "border_strong": "#b6c2d4",
+        "text": "#0f172a",
+        "muted": "#475569",
+        "disabled": "#94a3b8",
+        "accent": "#0284c7",        # crisp ocean blue
+        "accent_hover": "#0369a1",
+        "accent_pressed": "#075985",
+        "accent_soft": "#e0f2fe",
+        "accent_fg": "#ffffff",
+        "danger": "#dc2626",
+        "danger_hover": "#b91c1c",
+        "success": "#16a34a",
+        "success_soft": "#dcfce7",
+        "success_fg": "#166534",
+        "warning": "#d97706",
+        "warning_soft": "#fef3c7",
+        "warning_fg": "#92400e",
+        "danger_soft": "#fee2e2",
+        "danger_fg": "#991b1b",
+        "header_bg": "#0b1220",
+        "header_accent": "#0ea5e9",
+        "header_fg": "#f8fafc",
+        "header_muted": "#94a3b8",
+        "header_btn_bg": "#1e293b",
+        "header_btn_hover": "#334155",
+        "header_btn_border": "#334155",
+        "log_bg": "#0b1120",
+        "log_fg": "#dbe4f0",
+        "log_muted": "#64748b",
+        "log_ok": "#34d399",
+        "log_warn": "#fbbf24",
+        "log_err": "#fb7185",
+        "log_accent": "#38bdf8",
+        "tooltip_bg": "#0f172a",
+        "tooltip_fg": "#f8fafc",
+    },
+}
+UI_THEME_DEFAULT = "dark"
+UI_THEME_FILE = APP_DATA_DIR / "ui_theme.txt"
+UI_COLORS: dict[str, str] = dict(UI_THEMES[UI_THEME_DEFAULT])
+
+
+def load_ui_theme_preference() -> str:
+    try:
+        value = UI_THEME_FILE.read_text(encoding="utf-8").strip().lower()
+        if value in UI_THEMES:
+            return value
+    except Exception:  # noqa: BLE001
+        pass
+    return UI_THEME_DEFAULT
+
+
+def save_ui_theme_preference(theme_name: str) -> None:
+    if theme_name not in UI_THEMES:
+        return
+    try:
+        UI_THEME_FILE.parent.mkdir(parents=True, exist_ok=True)
+        UI_THEME_FILE.write_text(theme_name + "\n", encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def apply_windows_titlebar_theme(window, dark: bool = True) -> None:
+    """Sync the Windows 10/11 native window titlebar with dark/light theme."""
+    if sys.platform != "win32":
+        return
+    try:
+        if hasattr(window, "winfo_exists") and not window.winfo_exists():
+            return
+        import ctypes
+
+        hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
+        if not hwnd:
+            hwnd = window.winfo_id()
+        if not hwnd:
+            return
+        value = ctypes.c_int(1 if dark else 0)
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (Win11 / Win10 1903+)
+            res = ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, attr, ctypes.byref(value), ctypes.sizeof(value)
+            )
+            if res == 0:
+                break
+    except Exception:  # noqa: BLE001
+        pass
+
+# Fraction of the main window's vertical split given to the settings notebook
+# (the rest goes to the activity log).
+GUI_MAIN_SPLIT_RATIO = 0.62
+
+
+def enable_windows_dpi_awareness() -> None:
+    """Make Tk render crisply on high-DPI Windows displays.
+
+    Without this, Windows bitmap-stretches the whole window at 125-200%
+    scaling and every label looks blurry. Must run before ``tk.Tk()``.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)  # system DPI aware
+        except Exception:  # noqa: BLE001 - pre-Windows 8.1
+            ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def fit_window_geometry(root, width: int, height: int, min_width: int, min_height: int) -> None:
+    """Size a window for the current DPI and clamp it to the screen."""
+    try:
+        scale = max(1.0, float(root.winfo_fpixels("1i")) / 96.0)
+    except Exception:  # noqa: BLE001
+        scale = 1.0
+    try:
+        screen_w = int(root.winfo_screenwidth())
+        screen_h = int(root.winfo_screenheight())
+    except Exception:  # noqa: BLE001
+        screen_w, screen_h = 10_000, 10_000
+    w = min(int(width * scale), max(640, screen_w - 60))
+    h = min(int(height * scale), max(480, screen_h - 90))
+    root.geometry(f"{w}x{h}")
+    root.minsize(min(int(min_width * scale), w), min(int(min_height * scale), h))
+
+
+def apply_window_background(window) -> None:
+    try:
+        window.configure(background=UI_COLORS["bg"])
+    except Exception:  # noqa: BLE001
+        pass
+    apply_windows_titlebar_theme(window, dark=(UI_COLORS["bg"] == UI_THEMES["dark"]["bg"]))
+
+
+def style_text_widget(widget, kind: str = "plain") -> None:
+    """Give a raw ``tk.Text``/``tk.Listbox`` the app's flat modern look."""
+    c = UI_COLORS
+    if kind == "log":
+        options = dict(
+            background=c["log_bg"],
+            foreground=c["log_fg"],
+            insertbackground=c["log_fg"],
+            selectbackground="#334155",
+            selectforeground="#ffffff",
+            font=(UI_MONO_FAMILY, 9),
+        )
+    else:
+        options = dict(
+            background=c["input_bg"],
+            foreground=c["text"],
+            insertbackground=c["text"],
+            selectbackground=c["accent_soft"],
+            selectforeground=c["text"],
+            font=(UI_FONT_FAMILY, 10),
+        )
+    options.update(
+        relief="flat",
+        borderwidth=0,
+        highlightthickness=1,
+        highlightbackground=c["border"],
+        highlightcolor=c["accent"],
+    )
+    if isinstance(widget, tk.Text):
+        options.update(padx=12, pady=8, spacing1=1, spacing3=2)
+    for key, value in options.items():
+        try:
+            widget.configure(**{key: value})
+        except Exception:  # noqa: BLE001 - option not supported by this widget
+            pass
+    if kind == "log" and isinstance(widget, tk.Text):
+        try:
+            widget.tag_configure("ts", foreground=c["log_muted"])
+            widget.tag_configure("info", foreground=c["log_fg"])
+            widget.tag_configure("ok", foreground=c["log_ok"])
+            widget.tag_configure("warn", foreground=c["log_warn"])
+            widget.tag_configure("err", foreground=c["log_err"])
+            widget.tag_configure("accent", foreground=c["log_accent"])
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def apply_modern_theme(root, theme_name: str | None = None) -> "ttk.Style":
+    """Configure a sleek, elevated ttk studio theme (dark or light)."""
+    resolved_theme = theme_name if theme_name in UI_THEMES else load_ui_theme_preference()
+    UI_COLORS.clear()
+    UI_COLORS.update(UI_THEMES[resolved_theme])
+    c = UI_COLORS
+    f = UI_FONT_FAMILY
+    style = ttk.Style(root)
+    try:
+        style.theme_use("clam")
+    except tk.TclError:
+        pass
+    apply_window_background(root)
+    try:
+        import tkinter.font as tkfont
+
+        for name, size, weight in (
+            ("TkDefaultFont", 10, "normal"),
+            ("TkTextFont", 10, "normal"),
+            ("TkMenuFont", 10, "normal"),
+            ("TkHeadingFont", 10, "bold"),
+            ("TkCaptionFont", 10, "bold"),
+            ("TkTooltipFont", 9, "normal"),
+        ):
+            try:
+                tkfont.nametofont(name).configure(family=f, size=size, weight=weight)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            tkfont.nametofont("TkFixedFont").configure(family=UI_MONO_FAMILY, size=9)
+        except Exception:  # noqa: BLE001
+            pass
+    except Exception:  # noqa: BLE001
+        pass
+
+    style.configure(
+        ".",
+        background=c["bg"],
+        foreground=c["text"],
+        font=(f, 10),
+        bordercolor=c["border"],
+        lightcolor=c["bg"],
+        darkcolor=c["bg"],
+        troughcolor=c["surface_alt"],
+        focuscolor=c["accent"],
+        selectbackground=c["accent"],
+        selectforeground=c["accent_fg"],
+        insertcolor=c["text"],
+        fieldbackground=c["input_bg"],
+    )
+    style.map(".", foreground=[("disabled", c["disabled"])])
+
+    # Frames / labels (canvas & header)
+    style.configure("TFrame", background=c["bg"])
+    style.configure("TLabel", background=c["bg"], foreground=c["text"])
+    style.configure("Header.TFrame", background=c["header_bg"])
+    style.configure("HeaderAccent.TFrame", background=c["header_accent"])
+    style.configure("Header.TLabel", background=c["header_bg"], foreground=c["header_fg"], font=(f, 15, "bold"))
+    style.configure("HeaderSub.TLabel", background=c["header_bg"], foreground=c["header_muted"], font=(f, 9))
+    style.configure("Title.TLabel", font=(f, 15, "bold"))
+    style.configure("CardTitle.TLabel", background=c["bg"], foreground=c["text"], font=(f, 10, "bold"))
+    style.configure("Muted.TLabel", background=c["bg"], foreground=c["muted"], font=(f, 9))
+    style.configure("Status.TLabel", background=c["bg"], foreground=c["text"], justify="left")
+    style.configure("Field.TLabel", background=c["bg"], foreground=c["muted"], font=(f, 9, "bold"))
+    style.configure("Phase.TLabel", background=c["bg"], foreground=c["accent"], font=(f, 9, "bold"))
+    style.configure("StatusStrong.TLabel", background=c["bg"], foreground=c["text"], font=(f, 9, "bold"))
+
+    # Elevated card surfaces (so interior widgets never show mismatched bg patches)
+    style.configure("CardBorder.TFrame", background=c["border"])
+    style.configure("Card.TFrame", background=c["surface"])
+    style.configure("CardRule.TFrame", background=c["border"])
+    style.configure("Card.TLabel", background=c["surface"], foreground=c["text"])
+    style.configure("CardHeading.TLabel", background=c["surface"], foreground=c["accent"], font=(f, 10, "bold"))
+    style.configure("CardField.TLabel", background=c["surface"], foreground=c["muted"], font=(f, 9, "bold"))
+    style.configure("CardMuted.TLabel", background=c["surface"], foreground=c["muted"], font=(f, 9))
+    style.configure("CardStatus.TLabel", background=c["surface"], foreground=c["text"], justify="left", font=(f, 9))
+    style.configure("Card.TSeparator", background=c["border"])
+
+    # Section LabelFrames (kept styled for fallback/legacy callers)
+    style.configure(
+        "Section.TLabelframe",
+        background=c["surface"],
+        bordercolor=c["border"],
+        lightcolor=c["border"],
+        darkcolor=c["border"],
+        relief="solid",
+        borderwidth=1,
+        padding=(14, 10, 14, 12),
+    )
+    style.configure(
+        "Section.TLabelframe.Label",
+        background=c["bg"],
+        foreground=c["accent"],
+        font=(f, 10, "bold"),
+    )
+    style.configure("TLabelframe", background=c["surface"], bordercolor=c["border"])
+    style.configure("TLabelframe.Label", background=c["bg"], foreground=c["text"])
+    style.configure("TSeparator", background=c["border"])
+
+    # Buttons
+    style.configure(
+        "TButton",
+        background=c["surface_alt"],
+        foreground=c["text"],
+        bordercolor=c["border_strong"],
+        lightcolor=c["surface_alt"],
+        darkcolor=c["surface_alt"],
+        focusthickness=1,
+        focuscolor=c["accent"],
+        padding=(12, 5),
+        relief="flat",
+    )
+    style.map(
+        "TButton",
+        background=[("disabled", c["bg"]), ("pressed", c["border"]), ("active", c["border"])],
+        bordercolor=[("focus", c["accent"]), ("active", c["accent"])],
+        foreground=[("disabled", c["disabled"])],
+    )
+    for name, base, hover, pressed in (
+        ("Primary.TButton", c["accent"], c["accent_hover"], c["accent_pressed"]),
+        ("Accent.TButton", c["accent"], c["accent_hover"], c["accent_pressed"]),
+        ("Danger.TButton", c["danger"], c["danger_hover"], c["danger_hover"]),
+    ):
+        style.configure(
+            name,
+            background=base,
+            foreground=c["accent_fg"],
+            bordercolor=base,
+            lightcolor=base,
+            darkcolor=base,
+            font=(f, 10, "bold"),
+            padding=(16, 6),
+        )
+        style.map(
+            name,
+            background=[("disabled", c["surface_alt"]), ("pressed", pressed), ("active", hover)],
+            bordercolor=[("disabled", c["border"]), ("pressed", pressed), ("active", hover)],
+            foreground=[("disabled", c["disabled"])],
+        )
+    style.configure("Small.TButton", padding=(9, 3), font=(f, 9))
+    style.configure(
+        "Chip.TButton",
+        background=c["surface_alt"],
+        foreground=c["text"],
+        bordercolor=c["border_strong"],
+        lightcolor=c["surface_alt"],
+        darkcolor=c["surface_alt"],
+        padding=(10, 3),
+        font=(f, 9),
+    )
+    style.map(
+        "Chip.TButton",
+        background=[("active", c["accent"]), ("pressed", c["accent_pressed"])],
+        foreground=[("active", c["accent_fg"]), ("pressed", c["accent_fg"])],
+        bordercolor=[("active", c["accent"])],
+    )
+    style.configure(
+        "Header.TButton",
+        background=c["header_btn_bg"],
+        foreground=c["header_fg"],
+        bordercolor=c["header_btn_border"],
+        lightcolor=c["header_btn_bg"],
+        darkcolor=c["header_btn_bg"],
+        padding=(10, 4),
+        font=(f, 9),
+    )
+    style.map(
+        "Header.TButton",
+        background=[("pressed", c["header_btn_hover"]), ("active", c["header_btn_hover"])],
+        bordercolor=[("active", c["header_accent"])],
+        foreground=[("disabled", c["header_muted"])],
+    )
+
+    # Inputs
+    for widget_style in ("TEntry", "TCombobox", "TSpinbox"):
+        style.configure(
+            widget_style,
+            fieldbackground=c["input_bg"],
+            background=c["surface_alt"],
+            foreground=c["text"],
+            bordercolor=c["border_strong"],
+            lightcolor=c["input_bg"],
+            darkcolor=c["input_bg"],
+            arrowcolor=c["muted"],
+            insertcolor=c["text"],
+            padding=(7, 4),
+        )
+        style.map(
+            widget_style,
+            fieldbackground=[("readonly", c["input_bg"]), ("disabled", c["bg"])],
+            foreground=[("disabled", c["disabled"])],
+            bordercolor=[("focus", c["accent"]), ("hover", c["accent"])],
+            lightcolor=[("focus", c["accent"])],
+            darkcolor=[("focus", c["accent"])],
+            arrowcolor=[("disabled", c["disabled"]), ("active", c["accent"])],
+        )
+    style.map("TCombobox", selectbackground=[("readonly", c["input_bg"])], selectforeground=[("readonly", c["text"])])
+    try:
+        root.option_add("*TCombobox*Listbox.background", c["surface"])
+        root.option_add("*TCombobox*Listbox.foreground", c["text"])
+        root.option_add("*TCombobox*Listbox.selectBackground", c["accent"])
+        root.option_add("*TCombobox*Listbox.selectForeground", c["accent_fg"])
+        root.option_add("*TCombobox*Listbox.font", (f, 10))
+        root.option_add("*TCombobox*Listbox.relief", "flat")
+    except Exception:  # noqa: BLE001
+        pass
+
+    # Check / radio buttons (both canvas bg and elevated card bg)
+    for prefix, bg_color in (("", c["bg"]), ("Card.", c["surface"])):
+        for base_cls in ("TCheckbutton", "TRadiobutton"):
+            widget_style = f"{prefix}{base_cls}"
+            style.configure(
+                widget_style,
+                background=bg_color,
+                foreground=c["text"],
+                indicatorbackground=c["input_bg"],
+                indicatorforeground=c["accent_fg"],
+                upperbordercolor=c["border_strong"],
+                lowerbordercolor=c["border_strong"],
+                indicatormargin=(0, 0, 7, 0),
+                padding=(2, 3),
+                focuscolor=bg_color,
+            )
+            style.map(
+                widget_style,
+                background=[("active", bg_color)],
+                indicatorbackground=[
+                    ("disabled", c["bg"]),
+                    ("selected", c["accent"]),
+                    ("pressed", c["accent_soft"]),
+                ],
+                upperbordercolor=[("selected", c["accent"]), ("active", c["accent"])],
+                lowerbordercolor=[("selected", c["accent"]), ("active", c["accent"])],
+                foreground=[("disabled", c["disabled"])],
+            )
+
+    # Notebook
+    style.configure("TNotebook", background=c["bg"], bordercolor=c["border"], tabmargins=(2, 4, 2, 0), borderwidth=0)
+    style.configure(
+        "TNotebook.Tab",
+        background=c["surface_alt"],
+        foreground=c["muted"],
+        bordercolor=c["border"],
+        lightcolor=c["surface_alt"],
+        darkcolor=c["surface_alt"],
+        focuscolor=c["surface"],
+        padding=(20, 8),
+        font=(f, 10),
+    )
+    style.map(
+        "TNotebook.Tab",
+        background=[("selected", c["surface"]), ("active", c["border"])],
+        foreground=[("selected", c["accent"]), ("active", c["text"])],
+        lightcolor=[("selected", c["accent"])],
+        bordercolor=[("selected", c["border"])],
+        font=[("selected", (f, 10, "bold"))],
+        expand=[("selected", (0, 2, 0, 0))],
+    )
+
+    # Treeview
+    style.configure(
+        "Treeview",
+        background=c["input_bg"],
+        fieldbackground=c["input_bg"],
+        foreground=c["text"],
+        bordercolor=c["border"],
+        rowheight=28,
+        font=(f, 9),
+    )
+    style.map(
+        "Treeview",
+        background=[("selected", c["accent_soft"])],
+        foreground=[("selected", c["text"])],
+    )
+    style.configure(
+        "Treeview.Heading",
+        background=c["surface_alt"],
+        foreground=c["text"],
+        bordercolor=c["border"],
+        relief="flat",
+        font=(f, 9, "bold"),
+        padding=(8, 5),
+    )
+    style.map("Treeview.Heading", background=[("active", c["border"])])
+
+    # Progress bar / scrollbars / panes
+    style.configure(
+        "TProgressbar",
+        background=c["accent"],
+        troughcolor=c["surface_alt"],
+        bordercolor=c["border"],
+        lightcolor=c["accent"],
+        darkcolor=c["accent"],
+        thickness=9,
+    )
+    style.configure(
+        "TScrollbar",
+        background=c["surface_alt"],
+        troughcolor=c["bg"],
+        bordercolor=c["bg"],
+        lightcolor=c["surface_alt"],
+        darkcolor=c["surface_alt"],
+        arrowcolor=c["muted"],
+        gripcount=0,
+    )
+    style.map("TScrollbar", background=[("active", c["border_strong"]), ("pressed", c["accent"])])
+    style.configure("TPanedwindow", background=c["bg"])
+    style.configure("Sash", sashthickness=8, gripcount=0, background=c["bg"])
+    return style
+
+
 class _Tooltip:
     """Lightweight hover tooltip for any Tk widget (beginner help on hover)."""
 
@@ -8784,6 +10495,10 @@ class _Tooltip:
         widget.bind("<Enter>", self._schedule, add="+")
         widget.bind("<Leave>", self._hide, add="+")
         widget.bind("<ButtonPress>", self._hide, add="+")
+        # Unmap/Destroy don't always deliver <Leave> on Windows (e.g. switching
+        # tabs while hovering), which used to leave a floating tooltip behind.
+        widget.bind("<Unmap>", self._hide, add="+")
+        widget.bind("<Destroy>", self._hide, add="+")
 
     def _schedule(self, _event=None):
         self._cancel()
@@ -8800,7 +10515,10 @@ class _Tooltip:
     def _show(self):
         if self._tip is not None or not self.text:
             return
+        self._after_id = None
         try:
+            if not self.widget.winfo_exists() or not self.widget.winfo_ismapped():
+                return
             x = self.widget.winfo_rootx() + 18
             y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
             self._tip = tk.Toplevel(self.widget)
@@ -8810,13 +10528,16 @@ class _Tooltip:
                 self._tip,
                 text=self.text,
                 justify="left",
-                background="#fffbe6",
-                foreground="#1d1d1f",
-                relief="solid",
-                borderwidth=1,
+                background=UI_COLORS["tooltip_bg"],
+                foreground=UI_COLORS["tooltip_fg"],
+                relief="flat",
+                borderwidth=0,
+                highlightthickness=1,
+                highlightbackground=UI_COLORS["border"],
                 wraplength=self.wrap,
-                padx=8,
-                pady=5,
+                font=(UI_FONT_FAMILY, 9),
+                padx=10,
+                pady=6,
             )
             label.pack()
         except Exception:
@@ -8975,9 +10696,17 @@ class RegionPickerDialog:
     def __init__(self, app: "HimawariProcessorApp") -> None:
         self.app = app
         self.root = app.root
+        old = getattr(app, "_region_picker_dialog", None)
+        if old is not None:
+            try:
+                old.destroy()
+            except Exception:  # noqa: BLE001
+                pass
         self.window = tk.Toplevel(self.root)
+        app._region_picker_dialog = self.window
         self.window.title("Pick a region")
         self.window.transient(self.root)
+        apply_window_background(self.window)
         self._drag_start: tuple[float, float] | None = None
         self._box_id: int | None = None
         self._selection: tuple[float, float, float, float] | None = None
@@ -8985,32 +10714,98 @@ class RegionPickerDialog:
         self._draw_base_map()
         self._show_initial_bounds()
 
+        def _cleanup(event: tk.Event) -> None:
+            if event.widget is self.window and getattr(app, "_region_picker_dialog", None) is self.window:
+                app._region_picker_dialog = None
+
+        self.window.bind("<Destroy>", _cleanup)
+
     # -- layout ---------------------------------------------------------
     def _build(self) -> None:
+        self.window.bind("<Escape>", lambda _e: self.window.destroy())
+        header = ttk.Frame(self.window, style="Header.TFrame", padding=(16, 10))
+        header.pack(fill="x")
         ttk.Label(
-            self.window,
-            text="Drag a box over the map to set the flat-map crop. Landmasses are shown in green; the dashed cyan outline is the Himawari full-disk view.",
-            wraplength=self.CANVAS_W,
-        ).pack(padx=10, pady=(10, 6))
+            header,
+            text="Interactive Flat-Map Region Picker",
+            style="Header.TLabel",
+            font=(UI_FONT_FAMILY, 13, "bold"),
+        ).pack(anchor="w")
+        ttk.Label(
+            header,
+            text="Click a quick preset chip or drag a rectangle on the map. Dashed cyan = Himawari full-disk view.",
+            style="HeaderSub.TLabel",
+        ).pack(anchor="w", pady=(1, 0))
+        ttk.Frame(self.window, style="HeaderAccent.TFrame", height=2).pack(fill="x")
+
+        container = ttk.Frame(self.window, padding=14)
+        container.pack(fill="both", expand=True)
+
+        # Quick region preset chips for one-click framing
+        presets_bar = ttk.Frame(container)
+        presets_bar.pack(fill="x", pady=(0, 8))
+        ttk.Label(presets_bar, text="Quick regions:", style="Field.TLabel").pack(side="left", padx=(0, 8))
+        quick_regions = (
+            ("East Asia", (10.0, 52.0, 100.0, 152.0)),
+            ("Japan", (24.0, 47.0, 122.0, 150.0)),
+            ("Philippines & SCS", (3.0, 26.0, 105.0, 132.0)),
+            ("Indonesia", (-12.0, 8.0, 94.0, 142.0)),
+            ("Australia", (-45.0, -9.0, 110.0, 158.0)),
+            ("Full Disk", (-60.0, 60.0, 80.0, 200.0)),
+        )
+        for chip_label, bounds in quick_regions:
+            ttk.Button(
+                presets_bar,
+                text=chip_label,
+                style="Chip.TButton",
+                command=lambda b=bounds: self._select_preset_bounds(*b),
+            ).pack(side="left", padx=(0, 5))
+
         self.canvas = tk.Canvas(
-            self.window,
+            container,
             width=self.CANVAS_W,
             height=self.CANVAS_H,
-            bg="#0b1e3a",
+            bg="#08162c",
             highlightthickness=1,
-            highlightbackground="#3a4a60",
+            highlightbackground=UI_COLORS["border_strong"],
+            cursor="crosshair",
         )
-        self.canvas.pack(padx=10)
+        self.canvas.pack()
         self.canvas.bind("<ButtonPress-1>", self._on_press)
         self.canvas.bind("<B1-Motion>", self._on_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
-        self.estimate_var = tk.StringVar(value="Drag to select a region.")
-        ttk.Label(self.window, textvariable=self.estimate_var, style="Status.TLabel").pack(padx=10, pady=(6, 4))
-        row = ttk.Frame(self.window)
-        row.pack(pady=(4, 10))
-        self.apply_button = ttk.Button(row, text="Use This Region", command=self._apply, state="disabled")
-        self.apply_button.grid(row=0, column=0, padx=(0, 8))
-        ttk.Button(row, text="Cancel", command=self.window.destroy).grid(row=0, column=1)
+        self.canvas.bind("<Motion>", self._on_motion)
+
+        info_row = ttk.Frame(container)
+        info_row.pack(fill="x", pady=(8, 6))
+        info_row.columnconfigure(0, weight=1)
+        self.estimate_var = tk.StringVar(value="Drag to select a region or pick a quick preset above.")
+        self.cursor_coord_var = tk.StringVar(value="")
+        ttk.Label(info_row, textvariable=self.estimate_var, style="Status.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(info_row, textvariable=self.cursor_coord_var, style="Muted.TLabel").grid(
+            row=0, column=1, sticky="e", padx=(12, 0)
+        )
+
+        row = ttk.Frame(container)
+        row.pack(fill="x", pady=(2, 0))
+        row.columnconfigure(0, weight=1)
+        self.apply_button = ttk.Button(
+            row, text="Use This Region", command=self._apply, state="disabled", style="Primary.TButton"
+        )
+        self.apply_button.grid(row=0, column=1, padx=(0, 8))
+        ttk.Button(row, text="Cancel", command=self.window.destroy).grid(row=0, column=2)
+
+    def _select_preset_bounds(self, min_lat: float, max_lat: float, min_lon: float, max_lon: float) -> None:
+        self._selection = (min_lat, max_lat, min_lon, max_lon)
+        self._draw_selection_box()
+        self._update_estimate()
+        self.apply_button.configure(state="normal")
+
+    def _on_motion(self, event: tk.Event) -> None:
+        lon = self._x_to_lon(event.x)
+        lat = self._y_to_lat(event.y)
+        lat_hemi = "N" if lat >= 0 else "S"
+        self.cursor_coord_var.set(f"Cursor: {abs(lat):.1f}°{lat_hemi}, {self._lon_label(round(lon, 1))}")
 
     # -- coordinate helpers --------------------------------------------
     def _lon_to_x(self, lon: float) -> float:
@@ -9041,14 +10836,14 @@ class RegionPickerDialog:
         # Graticule first (faint), under the landmasses.
         for lon in range(60, 221, 20):
             x = self._lon_to_x(lon)
-            canvas.create_line(x, 0, x, self.CANVAS_H, fill="#16304f")
-            canvas.create_text(x, self.CANVAS_H - 8, text=self._lon_label(lon), fill="#7fa8d0", font=("TkDefaultFont", 7))
+            canvas.create_line(x, 0, x, self.CANVAS_H, fill="#132946")
+            canvas.create_text(x, self.CANVAS_H - 9, text=self._lon_label(lon), fill="#7aa2cc", font=(UI_FONT_FAMILY, 8))
         for lat in range(-80, 81, 20):
             y = self._lat_to_y(lat)
-            canvas.create_line(0, y, self.CANVAS_W, y, fill="#16304f")
-            canvas.create_text(16, y, text=f"{lat}", fill="#7fa8d0", font=("TkDefaultFont", 7))
+            canvas.create_line(0, y, self.CANVAS_W, y, fill="#132946")
+            canvas.create_text(18, y, text=f"{lat}°", fill="#7aa2cc", font=(UI_FONT_FAMILY, 8))
         equator_y = self._lat_to_y(0)
-        canvas.create_line(0, equator_y, self.CANVAS_W, equator_y, fill="#274c79")
+        canvas.create_line(0, equator_y, self.CANVAS_W, equator_y, fill="#244d7a")
         # Continents and islands so the user can see what they are selecting.
         self._draw_landmasses()
         # Himawari full-disk coverage outline + sub-satellite point on top.
@@ -9056,11 +10851,14 @@ class RegionPickerDialog:
         x2 = self._lon_to_x(200)
         y_top = self._lat_to_y(81)
         y_bottom = self._lat_to_y(-81)
-        canvas.create_rectangle(x1, y_top, x2, y_bottom, outline="#5fd0ff", dash=(4, 3))
-        canvas.create_text((x1 + x2) / 2, y_top + 12, text="Himawari full-disk view", fill="#5fd0ff", font=("TkDefaultFont", 8))
+        canvas.create_rectangle(x1, y_top, x2, y_bottom, outline="#38bdf8", dash=(5, 3), width=1.5)
+        canvas.create_text(
+            (x1 + x2) / 2, y_top + 13, text="Himawari Full-Disk Coverage", fill="#7dd3fc", font=(UI_FONT_FAMILY, 8, "bold")
+        )
         sub_x = self._lon_to_x(AHI_SUB_SATELLITE_LON_DEG)
-        canvas.create_line(sub_x, equator_y - 6, sub_x, equator_y + 6, fill="#ffd23f")
-        canvas.create_line(sub_x - 6, equator_y, sub_x + 6, equator_y, fill="#ffd23f")
+        canvas.create_oval(sub_x - 4, equator_y - 4, sub_x + 4, equator_y + 4, outline="#fbbf24", fill="#fbbf24")
+        canvas.create_line(sub_x, equator_y - 9, sub_x, equator_y + 9, fill="#fbbf24")
+        canvas.create_line(sub_x - 9, equator_y, sub_x + 9, equator_y, fill="#fbbf24")
         # Place-name labels on top of everything for orientation.
         self._draw_land_labels()
 
@@ -9072,7 +10870,7 @@ class RegionPickerDialog:
             for lon, lat in polygon:
                 coords.append(self._lon_to_x(lon))
                 coords.append(self._lat_to_y(lat))
-            canvas.create_polygon(*coords, fill="#33502b", outline="#7a9a5e", width=1)
+            canvas.create_polygon(*coords, fill="#264b3b", outline="#5ca383", width=1)
 
     def _draw_land_labels(self) -> None:
         """Draw place-name labels that fall inside the visible window."""
@@ -9081,7 +10879,7 @@ class RegionPickerDialog:
             y = self._lat_to_y(lat)
             if 2 <= x <= self.CANVAS_W - 2 and 2 <= y <= self.CANVAS_H - 2:
                 self.canvas.create_text(
-                    x, y, text=text, fill="#a8c0d8", font=("TkDefaultFont", 8, "bold")
+                    x, y, text=text, fill="#cbd5e1", font=(UI_FONT_FAMILY, 8, "bold")
                 )
 
     def _show_initial_bounds(self) -> None:
@@ -9147,24 +10945,40 @@ class RegionPickerDialog:
         self._update_estimate()
         self.apply_button.configure(state="normal")
 
+    def _effective_resolution_and_budget(self) -> tuple[float, int]:
+        resolution = FLAT_RESOLUTION_DEG
+        try:
+            resolution = float(self.app.flat_resolution_var.get())
+        except Exception:  # noqa: BLE001
+            pass
+        quality_var = getattr(self.app, "output_quality_var", None)
+        if quality_var is not None:
+            preset_deg = output_quality_resolution_deg(str(quality_var.get()))
+            if preset_deg is not None:
+                resolution = preset_deg
+        try:
+            budget = flat_map_pixel_budget(self.app._read_config())
+        except Exception:  # noqa: BLE001
+            try:
+                ram_gb = float(self.app.ram_limit_var.get())
+                budget = flat_map_pixel_budget(replace(default_config(), ram_limit_gb=ram_gb))
+            except Exception:  # noqa: BLE001
+                budget = MAX_FLAT_MAP_PIXELS
+        return resolution, budget
+
     def _update_estimate(self) -> None:
         if self._selection is None:
             return
         min_lat, max_lat, min_lon, max_lon = self._selection
-        try:
-            resolution = float(self.app.flat_resolution_var.get())
-        except Exception:
-            resolution = FLAT_RESOLUTION_DEG
-        text = (
-            f"lat {min_lat:g}..{max_lat:g}, lon {min_lon:g}..{max_lon:g}"
-        )
+        resolution, budget = self._effective_resolution_and_budget()
+        text = f"lat {min_lat:g}..{max_lat:g}, lon {min_lon:g}..{max_lon:g}"
         try:
             height, width = flat_map_shape(min_lat, max_lat, min_lon, max_lon, resolution)
             pixels = width * height
             peak_mb = pixels * 16 / 1.0e6
-            text += f"   ->  {width:,} x {height:,} px  (~{peak_mb:,.0f} MB peak, rough)"
-            if pixels > MAX_FLAT_MAP_PIXELS:
-                text += f"   TOO LARGE: over {MAX_FLAT_MAP_PIXELS:,} px; coarsen resolution or shrink the box."
+            text += f"   ->  {width:,} x {height:,} px  (~{peak_mb:,.0f} MB peak)"
+            if pixels > budget:
+                text += f"   (over {budget:,} px budget; resolution will auto-coarsen to fit)"
         except Exception as exc:
             text += f"   (size estimate unavailable: {exc})"
         self.estimate_var.set(text)
@@ -9179,6 +10993,11 @@ class RegionPickerDialog:
         self.app.flat_min_lon_var.set(str(min_lon))
         self.app.flat_max_lon_var.set(str(max_lon))
         self.app.map_view_var.set("flat")
+        if hasattr(self.app, "_map_style_var"):
+            if self.app._map_style_var.get() == "disk":
+                self.app._map_style_var.set("flat")
+            if hasattr(self.app, "_refresh_map_style_state"):
+                self.app._refresh_map_style_state()
         self.app.area_preset_var.set(AREA_PRESET_CUSTOM)
         self.app._append_log(
             f"Region picker set flat map bounds: lat {min_lat:g}..{max_lat:g}, lon {min_lon:g}..{max_lon:g}."
@@ -9198,8 +11017,7 @@ class HimawariProcessorApp:
 
         self.root = root
         self.root.title(f"{APP_DISPLAY_NAME} v{APP_VERSION}")
-        self.root.geometry("1060x800")
-        self.root.minsize(820, 520)
+        fit_window_geometry(self.root, 1140, 860, 880, 600)
         self.messages: queue.Queue[tuple[str, object]] = queue.Queue()
         self.worker: threading.Thread | None = None
         self.is_running = False
@@ -9241,6 +11059,11 @@ class HimawariProcessorApp:
         self.flat_min_lon_var = tk.StringVar(value=str(initial_config.flat_min_lon))
         self.flat_max_lon_var = tk.StringVar(value=str(initial_config.flat_max_lon))
         self.flat_resolution_var = tk.StringVar(value=str(initial_config.flat_resolution_deg))
+        self.output_quality_var = tk.StringVar(
+            value=output_quality_for_resolution(initial_config.flat_resolution_deg)
+        )
+        self.flat_interpolation_var = tk.StringVar(value=initial_config.flat_map_interpolation)
+        self.max_flat_pixels_var = tk.StringVar(value=str(initial_config.max_flat_map_pixels))
         self.timelapse_format_var = tk.StringVar(value=initial_config.timelapse_format)
         self.auto_download_var = tk.BooleanVar(value=initial_config.auto_download)
         self.gpu_acceleration_var = tk.BooleanVar(value=initial_config.gpu_acceleration)
@@ -9262,6 +11085,20 @@ class HimawariProcessorApp:
         self.overlay_theme_var = tk.StringVar(value=initial_config.overlay_theme)
         self.map_label_color_var = tk.StringVar(value=initial_config.map_label_color)
         self.night_boundary_color_var = tk.StringVar(value=initial_config.night_boundary_color)
+        self.typhoon_tracks_var = tk.BooleanVar(value=initial_config.add_typhoon_tracks)
+        self.typhoon_color_var = tk.StringVar(value=initial_config.typhoon_track_color)
+        self.typhoon_source_var = tk.StringVar(value=initial_config.typhoon_data_source)
+        self.timestamp_hud_var = tk.BooleanVar(value=initial_config.add_timestamp_hud)
+        self.hud_tz_offset_var = tk.StringVar(value=f"{initial_config.hud_tz_offset_hours:g}")
+        self.hud_position_var = tk.StringVar(value=initial_config.hud_position)
+        self.ir_colormap_var = tk.StringVar(value=initial_config.ir_colormap)
+        self.ir_colorbar_var = tk.BooleanVar(value=initial_config.add_ir_colorbar)
+        self.image_quality_var = tk.StringVar(value=str(initial_config.image_quality))
+        self.export_aspect_var = tk.StringVar(value=initial_config.export_aspect_preset)
+        self.follow_typhoon_var = tk.BooleanVar(value=initial_config.follow_typhoon)
+        self.follow_typhoon_span_var = tk.StringVar(value=f"{initial_config.follow_typhoon_span_deg:g}")
+        self.max_temp_cache_gb_var = tk.StringVar(value=f"{initial_config.max_temp_cache_gb:g}")
+        self.temp_cache_summary_var = tk.StringVar(value="Measuring temp cache...")
         self.status_var = tk.StringVar(value="Ready")
         self.progress_var = tk.DoubleVar(value=0)
         self.setup_status_var = tk.StringVar(value="")
@@ -9271,13 +11108,23 @@ class HimawariProcessorApp:
         self.output_dir_var = tk.StringVar(value=str(OUTPUT_DIR))
         self.temp_dir_var = tk.StringVar(value=str(TEMP_DIR))
         self.pending_log_messages: list[str] = []
+        self._closing = False
+        self._poll_after_id: str | None = None
+        self._setup_status_after_id: str | None = None
+        self._log_handler: logging.Handler | None = None
+        self._preview_running = False
+        self.quicklook_image: object | None = None
+        # Created here (not in _build_ui) so subclasses that override
+        # _build_ui (the Simple GUI) can still use the performance presets.
+        self.performance_status_var = tk.StringVar(value="")
+        self.performance_preset_var = tk.StringVar(value=PERFORMANCE_PRESETS[1])
 
         self._build_ui()
         self._install_log_handler()
         self._install_setup_watchers()
         self._update_setup_status()
         self._set_running(False)
-        self.root.after(100, self._poll_messages)
+        self._poll_after_id = self.root.after(100, self._poll_messages)
         # Save settings on close so unsaved Entry/color edits are not lost.
         self.root.protocol("WM_DELETE_WINDOW", self._on_close_window)
 
@@ -9297,9 +11144,16 @@ class HimawariProcessorApp:
 
     def _install_log_handler(self) -> None:
         configure_logging()
+        # Only ever attach one handler per app instance, and keep a reference
+        # so it can be removed on close (the module-level LOG outlives the
+        # window; leaked handlers kept feeding dead queues forever).
+        existing = getattr(self, "_log_handler", None)
+        if existing is not None:
+            LOG.removeHandler(existing)
         handler = QueueLogHandler(self.messages)
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%H:%M:%S"))
         LOG.addHandler(handler)
+        self._log_handler = handler
 
     @staticmethod
     def _mouse_wheel_units(event: tk.Event) -> int:
@@ -9313,20 +11167,76 @@ class HimawariProcessorApp:
             return 1
         return 0
 
+    def _ensure_mousewheel_binding(self) -> None:
+        if getattr(self, "_mousewheel_bound", False):
+            return
+        self._mousewheel_bound = True
+
+        def on_wheel(event: tk.Event) -> str | None:
+            if getattr(self, "_closing", False):
+                return None
+            widget = getattr(event, "widget", None)
+            if widget is None:
+                return None
+            try:
+                wclass = str(widget.winfo_class())
+            except Exception:  # noqa: BLE001
+                wclass = ""
+            if wclass in {"TCombobox", "TSpinbox", "Listbox", "Treeview", "Text"}:
+                return None
+            target_canvas: tk.Canvas | None = None
+            canvases = set(getattr(self, "_scrollable_canvases", ()))
+            cursor = widget
+            while cursor is not None:
+                if cursor in canvases:
+                    target_canvas = cursor  # type: ignore[assignment]
+                    break
+                cursor = getattr(cursor, "master", None)
+            if target_canvas is None:
+                return None
+            try:
+                bbox = target_canvas.bbox("all")
+                if not bbox or (bbox[3] - bbox[1]) <= target_canvas.winfo_height():
+                    return None
+            except Exception:  # noqa: BLE001
+                return None
+            units = self._mouse_wheel_units(event)
+            if units:
+                target_canvas.yview_scroll(units, "units")
+                return "break"
+            return None
+
+        try:
+            self.root.bind_all("<MouseWheel>", on_wheel, add="+")
+            self.root.bind_all("<Button-4>", on_wheel, add="+")
+            self.root.bind_all("<Button-5>", on_wheel, add="+")
+        except Exception:  # noqa: BLE001
+            pass
+
     def _create_scrollable_tab(self, notebook: ttk.Notebook, label: str) -> ttk.Frame:
         tab = ttk.Frame(notebook)
         tab.columnconfigure(0, weight=1)
         tab.rowconfigure(0, weight=1)
         notebook.add(tab, text=label)
 
-        canvas = tk.Canvas(tab, highlightthickness=0)
+        canvas = tk.Canvas(
+            tab,
+            highlightthickness=0,
+            borderwidth=0,
+            background=UI_COLORS["bg"],
+        )
         scrollbar = ttk.Scrollbar(tab, orient="vertical", command=canvas.yview)
-        inner = ttk.Frame(canvas, padding=(12, 10))
+        inner = ttk.Frame(canvas, padding=(14, 12))
         window_id = canvas.create_window((0, 0), window=inner, anchor="nw")
         canvas.configure(yscrollcommand=scrollbar.set)
 
         canvas.grid(row=0, column=0, sticky="nsew")
         scrollbar.grid(row=0, column=1, sticky="ns")
+
+        if not hasattr(self, "_scrollable_canvases"):
+            self._scrollable_canvases = []
+        self._scrollable_canvases.append(canvas)
+        self._ensure_mousewheel_binding()
 
         def refresh_scroll_region(_event: tk.Event | None = None) -> None:
             canvas.configure(scrollregion=canvas.bbox("all"))
@@ -9334,28 +11244,8 @@ class HimawariProcessorApp:
         def resize_inner(event: tk.Event) -> None:
             canvas.itemconfigure(window_id, width=event.width)
 
-        def on_mouse_wheel(event: tk.Event) -> str:
-            units = self._mouse_wheel_units(event)
-            if units:
-                canvas.yview_scroll(units, "units")
-            return "break"
-
-        def bind_mouse_wheel(_event: tk.Event) -> None:
-            canvas.bind_all("<MouseWheel>", on_mouse_wheel)
-            canvas.bind_all("<Button-4>", on_mouse_wheel)
-            canvas.bind_all("<Button-5>", on_mouse_wheel)
-
-        def unbind_mouse_wheel(_event: tk.Event) -> None:
-            canvas.unbind_all("<MouseWheel>")
-            canvas.unbind_all("<Button-4>")
-            canvas.unbind_all("<Button-5>")
-
         inner.bind("<Configure>", refresh_scroll_region)
         canvas.bind("<Configure>", resize_inner)
-        canvas.bind("<Enter>", bind_mouse_wheel)
-        canvas.bind("<Leave>", unbind_mouse_wheel)
-        inner.bind("<Enter>", bind_mouse_wheel)
-        inner.bind("<Leave>", unbind_mouse_wheel)
         return inner
 
     @staticmethod
@@ -9369,44 +11259,369 @@ class HimawariProcessorApp:
         return max(minimum_pane_height, min(desired, total_height - minimum_pane_height))
 
     def _configure_main_split(self) -> None:
+        old_id = getattr(self, "_sash_after_id", None)
+        if old_id:
+            try:
+                self.root.after_cancel(old_id)
+            except Exception:  # noqa: BLE001
+                pass
+            self._sash_after_id = None
+
         def set_initial_sash(attempt: int = 0) -> None:
+            self._sash_after_id = None
+            if getattr(self, "_closing", False):
+                return
+            if hasattr(self.main_pane, "winfo_exists") and not self.main_pane.winfo_exists():
+                return
             height = self.main_pane.winfo_height()
             if height < 360 and attempt < 20:
-                self.root.after(50, lambda: set_initial_sash(attempt + 1))
+                self._sash_after_id = self.root.after(50, lambda: set_initial_sash(attempt + 1))
                 return
             self.main_pane.sashpos(0, self._initial_split_position(height))
 
-        self.root.after_idle(set_initial_sash)
+        self._sash_after_id = self.root.after_idle(set_initial_sash)
+
+    def _reset_root_for_rebuild(self) -> None:
+        """Clear previous widgets so calling ``_build_ui()`` again never stacks UI."""
+        sash_id = getattr(self, "_sash_after_id", None)
+        if sash_id:
+            try:
+                self.root.after_cancel(sash_id)
+            except Exception:  # noqa: BLE001
+                pass
+            self._sash_after_id = None
+        for tip in getattr(self, "_tooltips", ()):
+            try:
+                tip._hide()
+            except Exception:  # noqa: BLE001
+                pass
+        self._tooltips = []
+        self._scrollable_canvases = []
+        for var, trace_id in getattr(self, "_swatch_traces", ()):
+            try:
+                var.trace_remove("write", trace_id)
+            except Exception:  # noqa: BLE001
+                pass
+        self._swatch_traces: list[tuple[tk.Variable, str]] = []
+        for child in list(self.root.winfo_children()):
+            try:
+                child.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+
+    @staticmethod
+    def _bind_dynamic_wraplength(label: ttk.Label, container: tk.Widget, margin: int = 36) -> None:
+        def _on_configure(event: tk.Event) -> None:
+            width = max(240, int(getattr(event, "width", 560)) - margin)
+            try:
+                label.configure(wraplength=width)
+            except Exception:  # noqa: BLE001
+                pass
+
+        container.bind("<Configure>", _on_configure, add="+")
+
+    def _make_color_picker_row(
+        self,
+        parent: tk.Widget,
+        variable: tk.StringVar,
+        title: str,
+        fallback: str,
+        choose_cmd: Callable[[], None] | None = None,
+    ) -> tuple[ttk.Frame, ttk.Entry, ttk.Button]:
+        """Build an ``[Entry][Swatch][Pick]`` row with a live colour chip."""
+        row = ttk.Frame(parent)
+        row.columnconfigure(0, weight=1)
+        entry = ttk.Entry(row, textvariable=variable, width=12)
+        entry.grid(row=0, column=0, sticky="ew")
+        action = choose_cmd or (lambda: self._choose_color(variable, title, fallback))
+        swatch = tk.Frame(
+            row,
+            width=22,
+            height=22,
+            highlightthickness=1,
+            highlightbackground=UI_COLORS["border_strong"],
+            cursor="hand2",
+        )
+        swatch.grid(row=0, column=1, padx=(6, 0))
+        swatch.grid_propagate(False)
+        swatch.bind("<Button-1>", lambda _e: action())
+        pick_btn = ttk.Button(row, text="Pick", style="Small.TButton", command=action)
+        pick_btn.grid(row=0, column=2, padx=(6, 0))
+
+        def _sync_swatch(*_args: object) -> None:
+            if not swatch.winfo_exists():
+                return
+            try:
+                r, g, b = parse_rgb_color(variable.get())
+                hex_color = f"#{r:02x}{g:02x}{b:02x}"
+                swatch.configure(background=hex_color, highlightbackground=UI_COLORS["border_strong"])
+            except Exception:  # noqa: BLE001
+                swatch.configure(background=UI_COLORS["surface_alt"], highlightbackground=UI_COLORS["danger"])
+
+        _sync_swatch()
+        if not hasattr(self, "_swatch_traces"):
+            self._swatch_traces = []
+        try:
+            trace_id = variable.trace_add("write", _sync_swatch)
+            self._swatch_traces.append((variable, trace_id))
+        except Exception:  # noqa: BLE001
+            pass
+        return row, entry, pick_btn
+
+    def _on_quality_preset_selected(self) -> None:
+        if getattr(self, "_syncing_quality_vars", False):
+            return
+        chosen = self.output_quality_var.get()
+        deg = output_quality_resolution_deg(chosen)
+        if deg is None:
+            return
+        try:
+            provisional = self._read_config()
+            budget = flat_map_pixel_budget(provisional)
+            fitted, adjusted = flat_resolution_for_budget(
+                provisional.flat_min_lat,
+                provisional.flat_max_lat,
+                provisional.flat_min_lon,
+                provisional.flat_max_lon,
+                deg,
+                max_pixels=budget,
+            )
+            if adjusted:
+                self._append_log(
+                    f"Output quality '{chosen}' coarsened to {fitted:g} deg/px to stay within the {budget:,} px budget."
+                )
+            deg = fitted
+        except Exception:  # noqa: BLE001
+            pass
+        self._syncing_quality_vars = True
+        try:
+            self.flat_resolution_var.set(f"{deg:g}")
+            self.output_quality_var.set(output_quality_for_resolution(deg))
+        finally:
+            self._syncing_quality_vars = False
+        self._update_setup_status()
+        self._write_current_settings()
+
+    def _sync_quality_from_resolution_var(self) -> None:
+        if getattr(self, "_syncing_quality_vars", False) or not hasattr(self, "output_quality_var"):
+            return
+        try:
+            deg = float(self.flat_resolution_var.get())
+        except Exception:  # noqa: BLE001
+            return
+        matched = output_quality_for_resolution(deg)
+        if self.output_quality_var.get() != matched:
+            self._syncing_quality_vars = True
+            try:
+                self.output_quality_var.set(matched)
+            finally:
+                self._syncing_quality_vars = False
+
+    @staticmethod
+    def _create_card(
+        parent: tk.Widget,
+        title: str,
+        subtitle: str = "",
+    ) -> tuple[ttk.Frame, ttk.Frame]:
+        """Create an elevated card (1px border, crisp surface interior, bold heading).
+
+        Returns ``(outer_frame, body_frame)``. Pack/grid ``outer_frame`` in the
+        parent, then populate ``body_frame``. Call ``_apply_card_styles(body)``
+        after populating so nested labels/frames/checks inherit the card surface.
+        """
+        outer = ttk.Frame(parent, style="CardBorder.TFrame", padding=1)
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(0, weight=1)
+        inner = ttk.Frame(outer, style="Card.TFrame", padding=(15, 11, 15, 13))
+        inner.grid(row=0, column=0, sticky="nsew")
+        inner.columnconfigure(0, weight=1)
+        inner.rowconfigure(2, weight=1)
+
+        hdr = ttk.Frame(inner, style="Card.TFrame")
+        hdr.grid(row=0, column=0, sticky="ew")
+        hdr.columnconfigure(0, weight=1)
+        ttk.Label(hdr, text=title, style="CardHeading.TLabel").grid(row=0, column=0, sticky="w")
+        if subtitle:
+            ttk.Label(hdr, text=subtitle, style="CardMuted.TLabel").grid(row=0, column=1, sticky="e", padx=(8, 0))
+
+        ttk.Frame(inner, style="CardRule.TFrame", height=1).grid(row=1, column=0, sticky="ew", pady=(6, 10))
+        body = ttk.Frame(inner, style="Card.TFrame")
+        body.grid(row=2, column=0, sticky="nsew")
+        return outer, body
+
+    @classmethod
+    def _apply_card_styles(cls, container: tk.Widget) -> None:
+        """Recursively map plain ttk widgets inside an elevated card to Card.* styles."""
+        style_map = {
+            "TFrame": {"": "Card.TFrame", "TFrame": "Card.TFrame"},
+            "TLabel": {
+                "": "Card.TLabel",
+                "TLabel": "Card.TLabel",
+                "Field.TLabel": "CardField.TLabel",
+                "Muted.TLabel": "CardMuted.TLabel",
+                "Status.TLabel": "CardStatus.TLabel",
+            },
+            "TCheckbutton": {"": "Card.TCheckbutton", "TCheckbutton": "Card.TCheckbutton"},
+            "TRadiobutton": {"": "Card.TRadiobutton", "TRadiobutton": "Card.TRadiobutton"},
+            "TSeparator": {"": "Card.TSeparator", "TSeparator": "Card.TSeparator"},
+        }
+        for child in container.winfo_children():
+            try:
+                wclass = str(child.winfo_class())
+                mapping = style_map.get(wclass)
+                if mapping is not None:
+                    current = str(child.cget("style") or "")
+                    target = mapping.get(current)
+                    if target:
+                        child.configure(style=target)
+            except Exception:  # noqa: BLE001
+                pass
+            cls._apply_card_styles(child)
+
+    def _toggle_ui_theme(self) -> None:
+        current = getattr(self, "_ui_theme", load_ui_theme_preference())
+        new_theme = "light" if current == "dark" else "dark"
+        self._ui_theme = new_theme
+        save_ui_theme_preference(new_theme)
+        apply_modern_theme(self.root, new_theme)
+        # Update non-ttk surfaces (scrollable canvases, text widgets, readiness pill, toggle button).
+        for canvas in getattr(self, "_scrollable_canvases", ()):
+            try:
+                if canvas.winfo_exists():
+                    canvas.configure(background=UI_COLORS["bg"])
+            except Exception:  # noqa: BLE001
+                pass
+        for attr, kind in (("log_text", "log"), ("recent_detail_text", "plain")):
+            widget = getattr(self, attr, None)
+            if widget is not None:
+                try:
+                    if widget.winfo_exists():
+                        style_text_widget(widget, kind)
+                except Exception:  # noqa: BLE001
+                    pass
+        btn = getattr(self, "theme_toggle_button", None)
+        if btn is not None:
+            try:
+                btn.configure(text="☀ Light" if new_theme == "dark" else "🌙 Dark")
+            except Exception:  # noqa: BLE001
+                pass
+        self._refresh_readiness_pill()
+
+    def _refresh_readiness_pill(self, setup_status: SetupStatus | None = None) -> None:
+        pill = getattr(self, "_readiness_pill", None)
+        if pill is None:
+            return
+        try:
+            if not pill.winfo_exists():
+                return
+        except Exception:  # noqa: BLE001
+            return
+        if setup_status is not None:
+            self._last_setup_status = setup_status
+        else:
+            setup_status = getattr(self, "_last_setup_status", None)
+        c = UI_COLORS
+        if getattr(self, "is_running", False):
+            text, bg, fg = "● Running", c["accent_soft"], c["header_fg"]
+        elif setup_status is None:
+            text, bg, fg = "● Ready", c["success_soft"], c["success_fg"]
+        elif not setup_status.ok:
+            text, bg, fg = "● Fix Setup", c["danger_soft"], c["danger_fg"]
+        elif setup_status.warnings:
+            text, bg, fg = "▲ Ready (Warnings)", c["warning_soft"], c["warning_fg"]
+        else:
+            text, bg, fg = "● Ready", c["success_soft"], c["success_fg"]
+        try:
+            pill.configure(text=text, background=bg, foreground=fg)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _clear_log_widget(self) -> None:
+        if not hasattr(self, "log_text"):
+            return
+        try:
+            self.log_text.configure(state="normal")
+            self.log_text.delete("1.0", "end")
+            self.log_text.configure(state="disabled")
+        except Exception:  # noqa: BLE001
+            pass
 
     def _build_ui(self) -> None:
-        style = ttk.Style(self.root)
-        try:
-            style.theme_use("clam")
-        except tk.TclError:
-            pass
-        style.configure("Title.TLabel", font=("Segoe UI", 17, "bold"))
-        style.configure("Section.TLabelframe", padding=12)
-        style.configure("Section.TLabelframe.Label", font=("Segoe UI", 10, "bold"))
-        style.configure("Primary.TButton", font=("Segoe UI", 10, "bold"))
-        style.configure("Status.TLabel", justify="left")
+        self._reset_root_for_rebuild()
+        if not hasattr(self, "_ui_theme"):
+            self._ui_theme = load_ui_theme_preference()
+        apply_modern_theme(self.root, self._ui_theme)
+        self.root.bind("<F1>", lambda _e: self._open_help_window())
 
         self.root.columnconfigure(0, weight=1)
-        self.root.rowconfigure(1, weight=1)
+        self.root.rowconfigure(2, weight=1)
 
-        title = ttk.Label(
-            self.root,
-            text=f"{APP_DISPLAY_NAME} v{APP_VERSION}",
-            style="Title.TLabel",
+        # -- Top Header Banner ----------------------------------------------
+        header = ttk.Frame(self.root, style="Header.TFrame", padding=(18, 12))
+        header.grid(row=0, column=0, sticky="ew")
+        header.columnconfigure(0, weight=1)
+        ttk.Frame(self.root, style="HeaderAccent.TFrame", height=2).grid(row=1, column=0, sticky="ew")
+
+        brand_box = ttk.Frame(header, style="Header.TFrame")
+        brand_box.grid(row=0, column=0, sticky="w")
+        ttk.Label(
+            brand_box,
+            text=f"🛰  {APP_DISPLAY_NAME}",
+            style="Header.TLabel",
+        ).pack(anchor="w")
+        ttk.Label(
+            brand_box,
+            text=f"v{APP_VERSION}  •  Low-RAM Satellite Imagery & Timelapse Studio",
+            style="HeaderSub.TLabel",
+        ).pack(anchor="w", pady=(1, 0))
+
+        header_tools = ttk.Frame(header, style="Header.TFrame")
+        header_tools.grid(row=0, column=1, sticky="e")
+        self._readiness_pill = tk.Label(
+            header_tools,
+            text="● Ready",
+            font=(UI_FONT_FAMILY, 9, "bold"),
+            padx=10,
+            pady=3,
+            background=UI_COLORS["success_soft"],
+            foreground=UI_COLORS["success_fg"],
+            relief="flat",
         )
-        title.grid(row=0, column=0, sticky="w", padx=16, pady=(14, 6))
+        self._readiness_pill.grid(row=0, column=0, padx=(0, 12))
+        self.theme_toggle_button = ttk.Button(
+            header_tools,
+            text="☀ Light" if self._ui_theme == "dark" else "🌙 Dark",
+            style="Header.TButton",
+            command=self._toggle_ui_theme,
+        )
+        self.theme_toggle_button.grid(row=0, column=1, padx=(0, 8))
+        ttk.Label(header_tools, text="View:", style="HeaderSub.TLabel").grid(row=0, column=2, padx=(2, 6))
+        self.ui_mode_box = ttk.Combobox(
+            header_tools,
+            textvariable=self.ui_mode_var,
+            values=("Simple", "Advanced"),
+            state="readonly",
+            width=10,
+        )
+        self.ui_mode_box.grid(row=0, column=3, padx=(0, 8))
+        self.ui_mode_box.bind("<<ComboboxSelected>>", lambda _event: self._refresh_ui_mode())
+        self.update_app_button = ttk.Button(
+            header_tools, text="Update App", style="Header.TButton", command=self._update_from_github
+        )
+        self.update_app_button.grid(row=0, column=4, padx=(0, 6))
+        self.help_button = ttk.Button(
+            header_tools, text="Help (?)", style="Header.TButton", command=self._open_help_window
+        )
+        self.help_button.grid(row=0, column=5)
 
+        # -- Main Split Workspace (Tabs + Activity Log) ---------------------
         self.main_pane = ttk.PanedWindow(self.root, orient="vertical")
-        self.main_pane.grid(row=1, column=0, sticky="nsew", padx=16, pady=8)
+        self.main_pane.grid(row=2, column=0, sticky="nsew", padx=14, pady=(10, 6))
 
         notebook_pane = ttk.Frame(self.main_pane)
         notebook_pane.columnconfigure(0, weight=1)
         notebook_pane.rowconfigure(0, weight=1)
-        self.main_pane.add(notebook_pane, weight=1)
+        self.main_pane.add(notebook_pane, weight=3)
 
         self.notebook = ttk.Notebook(notebook_pane)
         self.notebook.grid(row=0, column=0, sticky="nsew")
@@ -9417,317 +11632,485 @@ class HimawariProcessorApp:
         self.advanced_tab_id = self.notebook.tabs()[1]
 
         for col in (0, 1):
-            settings.columnconfigure(col, weight=1)
-            advanced.columnconfigure(col, weight=1)
+            settings.columnconfigure(col, weight=1, uniform="setup_cols")
+            advanced.columnconfigure(col, weight=1, uniform="adv_cols")
             recent.columnconfigure(col, weight=1)
 
-        source_frame = ttk.LabelFrame(settings, text="Source", style="Section.TLabelframe")
-        source_frame.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        # -- Tab 1: Run Setup -----------------------------------------------
+        source_card, source_frame = self._create_card(settings, "1. Data Source", "NOAA AWS S3 or Local HSD")
+        source_card.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
         source_frame.columnconfigure(0, weight=1)
-        ttk.Label(source_frame, text="NOAA AWS Himawari URL").grid(row=0, column=0, sticky="w")
-        ttk.Entry(source_frame, textvariable=self.url_var).grid(row=1, column=0, sticky="ew", pady=(2, 0))
+        ttk.Label(source_frame, text="NOAA AWS Himawari URL or imported local scan", style="Field.TLabel").grid(
+            row=0, column=0, columnspan=4, sticky="w"
+        )
+        self.url_entry = ttk.Entry(source_frame, textvariable=self.url_var)
+        self.url_entry.grid(row=1, column=0, sticky="ew", pady=(3, 0))
         self.latest_url_button = ttk.Button(source_frame, text="Latest FLDK", command=self._fill_latest_fldk_url)
-        self.latest_url_button.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=(2, 0))
+        self.latest_url_button.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=(3, 0))
         self.scan_browser_button = ttk.Button(source_frame, text="Choose Scan", command=self._open_scan_browser)
-        self.scan_browser_button.grid(row=1, column=2, sticky="ew", padx=(8, 0), pady=(2, 0))
+        self.scan_browser_button.grid(row=1, column=2, sticky="ew", padx=(6, 0), pady=(3, 0))
         self.local_files_button = ttk.Button(source_frame, text="Local Files...", command=self._choose_local_hsd_files)
-        self.local_files_button.grid(row=1, column=3, sticky="ew", padx=(8, 0), pady=(2, 0))
+        self.local_files_button.grid(row=1, column=3, sticky="ew", padx=(6, 0), pady=(3, 0))
         self.local_drop_label = ttk.Label(
             source_frame,
             text="Local offline import: choose or drop .DAT / .DAT.bz2 segment files.",
-            style="Status.TLabel",
+            style="Muted.TLabel",
         )
-        self.local_drop_label.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(8, 0))
-        ttk.Label(source_frame, text="Satellite Layer").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        self.local_drop_label.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(6, 4))
+        src_flags = ttk.Frame(source_frame)
+        src_flags.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(2, 0))
+        ttk.Checkbutton(
+            src_flags,
+            text="Auto-download missing satellite files",
+            variable=self.auto_download_var,
+        ).pack(side="left", padx=(0, 20))
+        ttk.Checkbutton(
+            src_flags,
+            text="Segment-aware downloads (skip unused segments on regional crops)",
+            variable=self.segment_aware_var,
+        ).pack(side="left")
+        # Kept ungridded for compatibility (only "standard" exists now).
         self.satellite_layer_box = ttk.Combobox(
             source_frame,
             textvariable=self.satellite_layer_var,
             values=SATELLITE_LAYER_MODES,
             state="readonly",
         )
-        self.satellite_layer_box.grid(row=4, column=0, sticky="ew", pady=(2, 0))
         self.satellite_layer_box.bind("<<ComboboxSelected>>", lambda _event: self._apply_satellite_layer_defaults())
         self._setup_optional_local_drop_target()
 
-        product_frame = ttk.LabelFrame(settings, text="Product", style="Section.TLabelframe")
-        product_frame.grid(row=1, column=0, sticky="nsew", padx=(0, 8), pady=(0, 10))
+        # Left card: Product & Fallbacks
+        product_card, product_frame = self._create_card(settings, "2. Product & Fallbacks")
+        product_card.grid(row=1, column=0, sticky="nsew", padx=(0, 6), pady=(0, 10))
         product_frame.columnconfigure(0, weight=1)
         product_frame.columnconfigure(1, weight=1)
-        ttk.Label(product_frame, text="Safe Preset").grid(row=0, column=0, sticky="w")
-        preset_box = ttk.Combobox(
-            product_frame,
-            values=BUILT_IN_PRESETS,
-            state="readonly",
+
+        ttk.Label(product_frame, text="Quick Safe Preset", style="Field.TLabel").grid(
+            row=0, column=0, columnspan=2, sticky="w"
         )
+        preset_box = ttk.Combobox(product_frame, values=BUILT_IN_PRESETS, state="readonly")
         self.preset_box = preset_box
-        preset_box.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(2, 10))
+        preset_box.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(2, 8))
         preset_box.bind("<<ComboboxSelected>>", lambda _event: self._apply_preset(preset_box.get()))
+
+        ttk.Label(product_frame, text="Output Mode", style="Field.TLabel").grid(row=2, column=0, sticky="w")
         mode_box = ttk.Combobox(
             product_frame,
             textvariable=self.mode_var,
             values=("Single Image", "Timelapse"),
             state="readonly",
         )
-        ttk.Label(product_frame, text="Output Mode").grid(row=2, column=0, sticky="w")
-        mode_box.grid(row=3, column=0, sticky="ew", pady=(2, 10), padx=(0, 8))
+        mode_box.grid(row=3, column=0, sticky="ew", pady=(2, 8), padx=(0, 6))
         mode_box.bind("<<ComboboxSelected>>", lambda _event: self._refresh_mode_state())
 
-        ttk.Label(product_frame, text="Image Format").grid(row=2, column=1, sticky="w")
+        ttk.Label(product_frame, text="Image Format", style="Field.TLabel").grid(row=2, column=1, sticky="w")
         ttk.Combobox(
             product_frame,
             textvariable=self.image_format_var,
-            values=("png", "tif"),
+            values=SUPPORTED_RASTER_FORMATS,
             state="readonly",
-        ).grid(row=3, column=1, sticky="ew", pady=(2, 10))
+        ).grid(row=3, column=1, sticky="ew", pady=(2, 8))
 
-        ttk.Label(product_frame, text="Composite / Band").grid(row=4, column=0, columnspan=2, sticky="w")
+        ttk.Label(product_frame, text="Composite / Band", style="Field.TLabel").grid(
+            row=4, column=0, columnspan=2, sticky="w"
+        )
         ttk.Combobox(
             product_frame,
             textvariable=self.composite_var,
             values=tuple(sorted(COMPOSITE_BANDS)),
             state="readonly",
-        ).grid(row=5, column=0, columnspan=2, sticky="ew", pady=(2, 0))
+        ).grid(row=5, column=0, columnspan=2, sticky="ew", pady=(2, 8))
 
-        timing_frame = ttk.LabelFrame(settings, text="Timelapse", style="Section.TLabelframe")
-        timing_frame.grid(row=1, column=1, sticky="nsew", padx=(8, 0), pady=(0, 10))
+        ttk.Label(product_frame, text="Export Aspect / Size", style="Field.TLabel").grid(row=6, column=0, sticky="w")
+        ttk.Label(product_frame, text="JPG/WebP Quality", style="Field.TLabel").grid(row=6, column=1, sticky="w")
+        ttk.Combobox(
+            product_frame,
+            textvariable=self.export_aspect_var,
+            values=EXPORT_ASPECT_ORDER,
+            state="readonly",
+        ).grid(row=7, column=0, sticky="ew", padx=(0, 8), pady=(2, 8))
+        ttk.Spinbox(
+            product_frame,
+            from_=50,
+            to=100,
+            increment=1,
+            textvariable=self.image_quality_var,
+            width=8,
+        ).grid(row=7, column=1, sticky="ew", pady=(2, 8))
+
+        ttk.Separator(product_frame, orient="horizontal").grid(
+            row=8, column=0, columnspan=2, sticky="ew", pady=(2, 8)
+        )
+        night_row = ttk.Frame(product_frame)
+        night_row.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        night_row.columnconfigure(0, weight=1)
+        ttk.Checkbutton(
+            night_row,
+            text="Night fallback for day-only products",
+            variable=self.night_fallback_var,
+            command=self._refresh_mode_state,
+        ).grid(row=0, column=0, sticky="w")
+        self.night_fallback_mode_box = ttk.Combobox(
+            night_row,
+            textvariable=self.night_fallback_mode_var,
+            values=("hybrid", "whole_frame_ir"),
+            state="readonly",
+            width=15,
+        )
+        self.night_fallback_mode_box.grid(row=0, column=1, sticky="e", padx=(8, 0))
+
+        ttk.Checkbutton(
+            product_frame,
+            text="Allow lower-quality fallback when optional packages/segments are missing",
+            variable=self.quality_fallback_var,
+        ).grid(row=10, column=0, columnspan=2, sticky="w", pady=(2, 2))
+        ttk.Checkbutton(
+            product_frame,
+            text="Write metadata sidecar (.json + GIS world file)",
+            variable=self.write_sidecar_var,
+        ).grid(row=11, column=0, columnspan=2, sticky="w", pady=(2, 0))
+
+        # Right card: Timelapse & Output Summary
+        timing_card, timing_frame = self._create_card(settings, "3. Timelapse & Output")
+        timing_card.grid(row=1, column=1, sticky="nsew", padx=(6, 0), pady=(0, 10))
         for col in (0, 1, 2):
             timing_frame.columnconfigure(col, weight=1)
-        ttk.Label(timing_frame, text="Hours Back").grid(row=0, column=0, sticky="w")
+
+        ttk.Label(timing_frame, text="Hours Back", style="Field.TLabel").grid(row=0, column=0, sticky="w")
         self.hours_spin = ttk.Spinbox(timing_frame, from_=1, to=240, textvariable=self.hours_var, width=8)
-        self.hours_spin.grid(row=1, column=0, sticky="ew", padx=(0, 8), pady=(2, 10))
+        self.hours_spin.grid(row=1, column=0, sticky="ew", padx=(0, 6), pady=(2, 8))
 
-        ttk.Label(timing_frame, text="Interval Minutes").grid(row=0, column=1, sticky="w")
+        ttk.Label(timing_frame, text="Interval (min)", style="Field.TLabel").grid(row=0, column=1, sticky="w")
         self.interval_spin = ttk.Spinbox(timing_frame, from_=1, to=120, textvariable=self.interval_var, width=8)
-        self.interval_spin.grid(row=1, column=1, sticky="ew", padx=(0, 8), pady=(2, 10))
+        self.interval_spin.grid(row=1, column=1, sticky="ew", padx=(0, 6), pady=(2, 8))
 
-        ttk.Label(timing_frame, text="FPS").grid(row=0, column=2, sticky="w")
+        ttk.Label(timing_frame, text="FPS", style="Field.TLabel").grid(row=0, column=2, sticky="w")
         self.fps_spin = ttk.Spinbox(timing_frame, from_=1, to=60, textvariable=self.fps_var, width=8)
-        self.fps_spin.grid(row=1, column=2, sticky="ew", pady=(2, 10))
+        self.fps_spin.grid(row=1, column=2, sticky="ew", pady=(2, 8))
 
-        ttk.Label(timing_frame, text="Format").grid(row=2, column=0, sticky="w")
-        ttk.Combobox(
+        ttk.Label(timing_frame, text="Animation Format", style="Field.TLabel").grid(row=2, column=0, sticky="w")
+        self.timelapse_format_box = ttk.Combobox(
             timing_frame,
             textvariable=self.timelapse_format_var,
             values=("gif", "mp4"),
             state="readonly",
-        ).grid(row=3, column=0, sticky="ew", padx=(0, 8), pady=(2, 0))
-        ttk.Checkbutton(
+        )
+        self.timelapse_format_box.grid(row=3, column=0, sticky="ew", padx=(0, 6), pady=(2, 8))
+        self.delete_frames_check = ttk.Checkbutton(
             timing_frame,
             text="Delete frame images after assembly",
             variable=self.delete_frames_var,
-        ).grid(row=3, column=1, columnspan=2, sticky="w", pady=(2, 0))
+        )
+        self.delete_frames_check.grid(row=3, column=1, columnspan=2, sticky="w", pady=(2, 8))
 
-        options_frame = ttk.LabelFrame(settings, text="Options", style="Section.TLabelframe")
-        options_frame.grid(row=2, column=0, columnspan=2, sticky="ew")
-        options_frame.columnconfigure(0, weight=1)
-        options_frame.columnconfigure(1, weight=1)
-        ttk.Checkbutton(
-            options_frame,
-            text="Auto-download missing satellite files",
-            variable=self.auto_download_var,
-        ).grid(row=0, column=0, sticky="w", pady=(2, 4))
-        ttk.Checkbutton(
-            options_frame,
-            text="Use night fallback for day-only products",
-            variable=self.night_fallback_var,
-        ).grid(row=0, column=1, sticky="w", pady=(2, 4))
-        ttk.Label(options_frame, text="Night Fallback Mode").grid(row=1, column=1, sticky="w", pady=(4, 4))
-        ttk.Combobox(
-            options_frame,
-            textvariable=self.night_fallback_mode_var,
-            values=("hybrid", "whole_frame_ir"),
+        ttk.Separator(timing_frame, orient="horizontal").grid(
+            row=4, column=0, columnspan=3, sticky="ew", pady=(2, 8)
+        )
+        ttk.Label(timing_frame, text="Output Folder", style="Field.TLabel").grid(
+            row=5, column=0, columnspan=3, sticky="w"
+        )
+        out_row = ttk.Frame(timing_frame)
+        out_row.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(2, 8))
+        out_row.columnconfigure(0, weight=1)
+        ttk.Entry(out_row, textvariable=self.output_dir_var, state="readonly").grid(row=0, column=0, sticky="ew")
+        self.simple_output_button = ttk.Button(
+            out_row,
+            text="Browse...",
+            command=self._choose_output_dir,
+        )
+        self.simple_output_button.grid(row=0, column=1, padx=(8, 0))
+
+        ttk.Label(timing_frame, text="Run Summary", style="Field.TLabel").grid(
+            row=7, column=0, columnspan=3, sticky="w"
+        )
+        summary_lbl = ttk.Label(
+            timing_frame,
+            textvariable=self.run_summary_var,
+            style="Muted.TLabel",
+            wraplength=460,
+            justify="left",
+        )
+        summary_lbl.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(2, 0))
+        self._bind_dynamic_wraplength(summary_lbl, timing_frame, margin=34)
+
+        # Card 4: Map Styling & Overlays
+        options_card, options_frame = self._create_card(settings, "4. Map Styling & Overlays", "Theme, Borders, Labels & Tracks")
+        options_card.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        options_frame.columnconfigure(0, weight=3)
+        options_frame.columnconfigure(1, weight=2)
+        options_frame.columnconfigure(2, weight=3)
+
+        theme_bar = ttk.Frame(options_frame)
+        theme_bar.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 8))
+        theme_bar.columnconfigure(2, weight=1)
+        ttk.Label(theme_bar, text="Overlay Theme:", style="Field.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 6))
+        self.overlay_theme_box = ttk.Combobox(
+            theme_bar,
+            textvariable=self.overlay_theme_var,
+            values=list(OVERLAY_THEME_ORDER),
             state="readonly",
-        ).grid(row=1, column=1, sticky="e", padx=(150, 8), pady=(4, 4))
+            width=22,
+        )
+        self.overlay_theme_box.grid(row=0, column=1, sticky="w")
+        self.overlay_theme_box.bind("<<ComboboxSelected>>", lambda _event: self._on_overlay_theme_change())
         ttk.Checkbutton(
-            options_frame,
-            text="Allow lower-quality fallback if true color dependencies are missing",
-            variable=self.quality_fallback_var,
-        ).grid(row=1, column=0, sticky="w", pady=(4, 4))
-        ttk.Checkbutton(
-            options_frame,
-            text="Draw coastline and country border lines",
-            variable=self.border_lines_var,
-        ).grid(row=2, column=0, sticky="w", pady=(4, 4))
-        self.overlay_check_button = ttk.Button(options_frame, text="Check Overlay Setup", command=self._check_overlays)
-        self.overlay_check_button.grid(row=2, column=1, sticky="e", padx=(0, 8), pady=(4, 4))
-        ttk.Checkbutton(
-            options_frame,
+            theme_bar,
             text="Zoom Earth-style flat map",
             variable=self.zoom_earth_style_var,
             command=self._on_zoom_earth_toggle,
-        ).grid(row=3, column=0, sticky="w", pady=(4, 4))
-        labels_row = ttk.Frame(options_frame)
-        labels_row.grid(row=3, column=1, sticky="ew", pady=(4, 4))
-        labels_row.columnconfigure(2, weight=1)
+        ).grid(row=0, column=2, sticky="w", padx=(18, 8))
+        self.overlay_check_button = ttk.Button(
+            theme_bar, text="Check Overlay Setup", command=self._check_overlays
+        )
+        self.overlay_check_button.grid(row=0, column=3, sticky="e")
+
+        ttk.Separator(options_frame, orient="horizontal").grid(
+            row=1, column=0, columnspan=3, sticky="ew", pady=(0, 8)
+        )
+        ttk.Label(options_frame, text="Layer", style="Field.TLabel").grid(row=2, column=0, sticky="w", pady=(0, 4))
+        ttk.Label(options_frame, text="Option", style="Field.TLabel").grid(row=2, column=1, sticky="w", pady=(0, 4))
+        ttk.Label(options_frame, text="Color", style="Field.TLabel").grid(row=2, column=2, sticky="w", pady=(0, 4))
+
+        # Row 3: Coastline & Borders
         ttk.Checkbutton(
-            labels_row,
-            text="Labels",
+            options_frame,
+            text="Coastline & country borders",
+            variable=self.border_lines_var,
+            command=self._refresh_mode_state,
+        ).grid(row=3, column=0, sticky="w", pady=3)
+        border_opt = ttk.Frame(options_frame)
+        border_opt.grid(row=3, column=1, sticky="ew", padx=(0, 10), pady=3)
+        ttk.Label(border_opt, text="Width:", style="Muted.TLabel").pack(side="left", padx=(0, 6))
+        self.border_width_spin = ttk.Spinbox(
+            border_opt, from_=0.25, to=5.0, increment=0.25, textvariable=self.border_width_var, width=6
+        )
+        self.border_width_spin.pack(side="left")
+        border_color_row, self._border_color_entry, self._border_color_btn = self._make_color_picker_row(
+            options_frame,
+            self.border_color_var,
+            "Choose border line color",
+            SATELLITE_LAYER_BORDER_COLOR,
+            choose_cmd=self._choose_border_color,
+        )
+        border_color_row.grid(row=3, column=2, sticky="ew", pady=3)
+
+        # Row 4: Map Labels
+        ttk.Checkbutton(
+            options_frame,
+            text="Place & city labels",
             variable=self.map_labels_var,
-        ).grid(row=0, column=0, sticky="w")
-        ttk.Label(labels_row, text="Size").grid(row=0, column=1, sticky="w", padx=(14, 4))
-        ttk.Spinbox(
-            labels_row,
+            command=self._refresh_mode_state,
+        ).grid(row=4, column=0, sticky="w", pady=3)
+        label_opt = ttk.Frame(options_frame)
+        label_opt.grid(row=4, column=1, sticky="ew", padx=(0, 10), pady=3)
+        ttk.Label(label_opt, text="Size:", style="Muted.TLabel").pack(side="left", padx=(0, 14))
+        self.map_label_size_spin = ttk.Spinbox(
+            label_opt,
             from_=MAP_LABEL_SIZE_MIN,
             to=MAP_LABEL_SIZE_MAX,
             increment=1,
             textvariable=self.map_label_size_var,
-            width=5,
-        ).grid(row=0, column=2, sticky="w")
+            width=6,
+        )
+        self.map_label_size_spin.pack(side="left")
+        label_color_row, self._label_color_entry, self._label_color_btn = self._make_color_picker_row(
+            options_frame,
+            self.map_label_color_var,
+            "Map label color",
+            MAP_LABEL_COLOR,
+        )
+        label_color_row.grid(row=4, column=2, sticky="ew", pady=3)
+
+        # Row 5: Night Boundary
         ttk.Checkbutton(
             options_frame,
-            text="Night Boundary",
+            text="Solar day/night boundary",
             variable=self.night_boundary_var,
-        ).grid(row=4, column=0, sticky="w", pady=(4, 4))
+            command=self._refresh_mode_state,
+        ).grid(row=5, column=0, sticky="w", pady=3)
+        ttk.Label(options_frame, text="Solar terminator line", style="Muted.TLabel").grid(
+            row=5, column=1, sticky="w", padx=(0, 10), pady=3
+        )
+        night_color_row, self._night_color_entry, self._night_color_btn = self._make_color_picker_row(
+            options_frame,
+            self.night_boundary_color_var,
+            "Night boundary color",
+            NIGHT_BOUNDARY_COLOR,
+        )
+        night_color_row.grid(row=5, column=2, sticky="ew", pady=3)
+
+        # Row 6: Crosshair
         ttk.Checkbutton(
             options_frame,
-            text="Crosshair",
+            text="Center crosshair marker",
             variable=self.crosshair_var,
-        ).grid(row=4, column=1, sticky="w", pady=(4, 4))
-        ttk.Label(options_frame, text="Crosshair Type").grid(row=5, column=0, sticky="w", pady=(4, 4))
-        ttk.Combobox(
-            options_frame,
+            command=self._refresh_mode_state,
+        ).grid(row=6, column=0, sticky="w", pady=3)
+        cross_opt = ttk.Frame(options_frame)
+        cross_opt.grid(row=6, column=1, sticky="ew", padx=(0, 10), pady=3)
+        cross_opt.columnconfigure(1, weight=1)
+        ttk.Label(cross_opt, text="Style:", style="Muted.TLabel").grid(row=0, column=0, padx=(0, 8))
+        self.crosshair_type_box = ttk.Combobox(
+            cross_opt,
             textvariable=self.crosshair_type_var,
             values=CROSSHAIR_TYPES,
             state="readonly",
-        ).grid(row=6, column=0, sticky="ew", pady=(2, 0), padx=(0, 8))
-        ttk.Label(options_frame, text="Crosshair Color").grid(row=5, column=1, sticky="w", padx=(0, 8), pady=(4, 4))
-        crosshair_color_row = ttk.Frame(options_frame)
-        crosshair_color_row.grid(row=6, column=1, sticky="ew")
-        crosshair_color_row.columnconfigure(0, weight=1)
-        ttk.Entry(crosshair_color_row, textvariable=self.crosshair_color_var, width=14).grid(row=0, column=0, sticky="ew")
-        ttk.Button(crosshair_color_row, text="Pick", command=self._choose_crosshair_color).grid(row=0, column=1, padx=(8, 0))
-        ttk.Label(
+            width=12,
+        )
+        self.crosshair_type_box.grid(row=0, column=1, sticky="ew")
+        cross_color_row, self._cross_color_entry, self._cross_color_btn = self._make_color_picker_row(
             options_frame,
-            text="Unavailable map feeds: " + ", ".join(UNSUPPORTED_MAP_OVERLAYS),
-            style="Status.TLabel",
-            wraplength=760,
-        ).grid(row=7, column=0, columnspan=2, sticky="ew", pady=(4, 4))
-        ttk.Label(options_frame, text="Border Color").grid(row=8, column=1, sticky="w", padx=(0, 8))
-        color_row = ttk.Frame(options_frame)
-        color_row.grid(row=9, column=1, sticky="ew")
-        color_row.columnconfigure(0, weight=1)
-        ttk.Entry(color_row, textvariable=self.border_color_var, width=14).grid(row=0, column=0, sticky="ew")
-        ttk.Button(color_row, text="Pick", command=self._choose_border_color).grid(row=0, column=1, padx=(8, 0))
-        ttk.Label(options_frame, text="Border Width").grid(row=8, column=0, sticky="w", pady=(4, 4))
-        ttk.Spinbox(
-            options_frame,
-            from_=0.25,
-            to=5.0,
-            increment=0.25,
-            textvariable=self.border_width_var,
-            width=8,
-        ).grid(row=9, column=0, sticky="w", pady=(2, 0))
+            self.crosshair_color_var,
+            "Choose crosshair color",
+            CROSSHAIR_COLOR,
+            choose_cmd=self._choose_crosshair_color,
+        )
+        cross_color_row.grid(row=6, column=2, sticky="ew", pady=3)
 
-        ttk.Separator(options_frame, orient="horizontal").grid(
-            row=10, column=0, columnspan=2, sticky="ew", pady=(8, 6)
-        )
-        ttk.Label(options_frame, text="Overlay Theme").grid(row=11, column=0, sticky="w", pady=(2, 4))
-        self.overlay_theme_box = ttk.Combobox(
-            options_frame,
-            textvariable=self.overlay_theme_var,
-            values=list(OVERLAY_THEME_ORDER),
-            state="readonly",
-        )
-        self.overlay_theme_box.grid(row=11, column=0, sticky="ew", padx=(110, 8), pady=(2, 4))
-        self.overlay_theme_box.bind("<<ComboboxSelected>>", lambda _event: self._on_overlay_theme_change())
-        ttk.Label(options_frame, text="Label Color").grid(row=11, column=1, sticky="w", padx=(0, 8), pady=(2, 4))
-        label_color_row = ttk.Frame(options_frame)
-        label_color_row.grid(row=12, column=1, sticky="ew", pady=(0, 4))
-        label_color_row.columnconfigure(0, weight=1)
-        ttk.Entry(label_color_row, textvariable=self.map_label_color_var, width=14).grid(row=0, column=0, sticky="ew")
-        ttk.Button(
-            label_color_row,
-            text="Pick",
-            command=lambda: self._choose_color(self.map_label_color_var, "Map label color", MAP_LABEL_COLOR),
-        ).grid(row=0, column=1, padx=(8, 0))
-        ttk.Label(options_frame, text="Night Line Color").grid(row=12, column=0, sticky="w", pady=(0, 4))
-        night_color_row = ttk.Frame(options_frame)
-        night_color_row.grid(row=13, column=0, sticky="ew", pady=(0, 4))
-        night_color_row.columnconfigure(0, weight=1)
-        ttk.Entry(night_color_row, textvariable=self.night_boundary_color_var, width=14).grid(row=0, column=0, sticky="ew")
-        ttk.Button(
-            night_color_row,
-            text="Pick",
-            command=lambda: self._choose_color(
-                self.night_boundary_color_var, "Night boundary color", NIGHT_BOUNDARY_COLOR
-            ),
-        ).grid(row=0, column=1, padx=(8, 0))
+        # Row 7: Typhoon Tracks
         ttk.Checkbutton(
             options_frame,
-            text="Segment-aware downloads (regional crops skip unused scan segments)",
-            variable=self.segment_aware_var,
-        ).grid(row=14, column=0, columnspan=2, sticky="w", pady=(6, 2))
+            text="Typhoon / cyclone tracks",
+            variable=self.typhoon_tracks_var,
+            command=self._refresh_mode_state,
+        ).grid(row=7, column=0, sticky="w", pady=3)
+        typhoon_opt = ttk.Frame(options_frame)
+        typhoon_opt.grid(row=7, column=1, sticky="ew", padx=(0, 10), pady=3)
+        typhoon_opt.columnconfigure(1, weight=1)
+        ttk.Label(typhoon_opt, text="Feed:", style="Muted.TLabel").grid(row=0, column=0, padx=(0, 10))
+        self.typhoon_source_entry = ttk.Entry(typhoon_opt, textvariable=self.typhoon_source_var, width=14)
+        self.typhoon_source_entry.grid(row=0, column=1, sticky="ew")
+        typhoon_color_row, self._typhoon_color_entry, self._typhoon_color_btn = self._make_color_picker_row(
+            options_frame,
+            self.typhoon_color_var,
+            "Typhoon track color",
+            TYPHOON_TRACK_COLOR,
+        )
+        typhoon_color_row.grid(row=7, column=2, sticky="ew", pady=3)
+
+        # Row 8: Timestamp & Satellite HUD Watermark
         ttk.Checkbutton(
             options_frame,
-            text="Write a metadata sidecar (.json + world file) next to each image",
-            variable=self.write_sidecar_var,
-        ).grid(row=15, column=0, columnspan=2, sticky="w", pady=(2, 2))
-
-        simple_frame = ttk.LabelFrame(settings, text="Simple View", style="Section.TLabelframe")
-        simple_frame.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(10, 0))
-        simple_frame.columnconfigure(0, weight=1)
-        simple_frame.columnconfigure(1, weight=1)
-        ttk.Label(simple_frame, text="View Mode").grid(row=0, column=0, sticky="w")
-        self.ui_mode_box = ttk.Combobox(
-            simple_frame,
-            textvariable=self.ui_mode_var,
-            values=("Simple", "Advanced"),
+            text="Timestamp & satellite HUD badge",
+            variable=self.timestamp_hud_var,
+            command=self._refresh_mode_state,
+        ).grid(row=8, column=0, sticky="w", pady=3)
+        hud_tz_opt = ttk.Frame(options_frame)
+        hud_tz_opt.grid(row=8, column=1, sticky="ew", padx=(0, 10), pady=3)
+        ttk.Label(hud_tz_opt, text="UTC Offset:", style="Muted.TLabel").pack(side="left", padx=(0, 6))
+        self.hud_tz_spin = ttk.Spinbox(
+            hud_tz_opt, from_=-14, to=14, increment=0.5, textvariable=self.hud_tz_offset_var, width=6
+        )
+        self.hud_tz_spin.pack(side="left")
+        hud_pos_row = ttk.Frame(options_frame)
+        hud_pos_row.grid(row=8, column=2, sticky="ew", pady=3)
+        hud_pos_row.columnconfigure(1, weight=1)
+        ttk.Label(hud_pos_row, text="Corner:", style="Muted.TLabel").grid(row=0, column=0, padx=(0, 8))
+        self.hud_position_box = ttk.Combobox(
+            hud_pos_row,
+            textvariable=self.hud_position_var,
+            values=HUD_POSITIONS,
             state="readonly",
+            width=13,
         )
-        self.ui_mode_box.grid(row=1, column=0, sticky="ew", padx=(0, 8), pady=(2, 8))
-        self.ui_mode_box.bind("<<ComboboxSelected>>", lambda _event: self._refresh_ui_mode())
-        ttk.Label(simple_frame, text="Output Folder").grid(row=0, column=1, sticky="w")
-        ttk.Entry(simple_frame, textvariable=self.output_dir_var, state="readonly").grid(
-            row=1, column=1, sticky="ew", pady=(2, 8)
-        )
-        self.simple_output_button = ttk.Button(
-            simple_frame,
-            text="Choose Output Folder",
-            command=self._choose_output_dir,
-        )
-        self.simple_output_button.grid(row=2, column=1, sticky="ew", pady=(2, 0))
-        ttk.Label(simple_frame, text="Run Summary").grid(row=2, column=0, sticky="w", padx=(0, 8))
-        ttk.Label(
-            simple_frame,
-            textvariable=self.run_summary_var,
-            style="Status.TLabel",
-            wraplength=560,
-        ).grid(row=3, column=0, columnspan=2, sticky="ew", pady=(2, 0))
+        self.hud_position_box.grid(row=0, column=1, sticky="ew")
 
-        status_frame = ttk.LabelFrame(settings, text="Setup Status", style="Section.TLabelframe")
-        status_frame.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        # Row 9: Meteorological IR Colormap & Colorbar
+        ir_left = ttk.Frame(options_frame)
+        ir_left.grid(row=9, column=0, sticky="ew", padx=(0, 10), pady=3)
+        ir_left.columnconfigure(1, weight=1)
+        ttk.Label(ir_left, text="IR Palette:", style="Field.TLabel").grid(row=0, column=0, padx=(0, 8))
+        self.ir_colormap_box = ttk.Combobox(
+            ir_left,
+            textvariable=self.ir_colormap_var,
+            values=IR_COLORMAPS,
+            state="readonly",
+            width=14,
+        )
+        self.ir_colormap_box.grid(row=0, column=1, sticky="ew")
+        ttk.Checkbutton(
+            options_frame,
+            text="Draw IR temperature colorbar",
+            variable=self.ir_colorbar_var,
+        ).grid(row=9, column=1, sticky="w", padx=(0, 10), pady=3)
+        ttk.Label(
+            options_frame,
+            text="Enhances IR / WV single bands (B07–B16)",
+            style="Muted.TLabel",
+        ).grid(row=9, column=2, sticky="w", pady=3)
+
+        # Row 10: Storm Auto-Crop & Storm-Following Timelapse
+        ttk.Checkbutton(
+            options_frame,
+            text="Follow active typhoon (flat timelapse)",
+            variable=self.follow_typhoon_var,
+            command=self._refresh_mode_state,
+        ).grid(row=10, column=0, sticky="w", pady=3)
+        storm_span_row = ttk.Frame(options_frame)
+        storm_span_row.grid(row=10, column=1, sticky="ew", padx=(0, 10), pady=3)
+        ttk.Label(storm_span_row, text="Span (°):", style="Muted.TLabel").pack(side="left", padx=(0, 6))
+        self.follow_typhoon_span_spin = ttk.Spinbox(
+            storm_span_row, from_=2, to=55, increment=1, textvariable=self.follow_typhoon_span_var, width=6
+        )
+        self.follow_typhoon_span_spin.pack(side="left")
+        self.center_typhoon_button = ttk.Button(
+            options_frame,
+            text="Center on Active Storm",
+            style="Small.TButton",
+            command=self._center_on_active_typhoon,
+        )
+        self.center_typhoon_button.grid(row=10, column=2, sticky="ew", pady=3)
+
+        unsupported_lbl = ttk.Label(
+            options_frame,
+            text="Note — external map feeds not bundled: " + ", ".join(UNSUPPORTED_MAP_OVERLAYS),
+            style="Muted.TLabel",
+            wraplength=900,
+        )
+        unsupported_lbl.grid(row=11, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        self._bind_dynamic_wraplength(unsupported_lbl, options_frame, margin=34)
+
+        # Card 5: Live Setup Status
+        status_card, status_frame = self._create_card(settings, "5. Readiness & Setup Status")
+        status_card.grid(row=3, column=0, columnspan=2, sticky="ew")
         status_frame.columnconfigure(0, weight=1)
-        ttk.Label(
+        setup_lbl = ttk.Label(
             status_frame,
             textvariable=self.setup_status_var,
             style="Status.TLabel",
             wraplength=960,
-        ).grid(row=0, column=0, sticky="ew")
+        )
+        setup_lbl.grid(row=0, column=0, sticky="ew")
+        self._bind_dynamic_wraplength(setup_lbl, status_frame, margin=34)
 
-        performance_frame = ttk.LabelFrame(advanced, text="Performance", style="Section.TLabelframe")
-        performance_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 8), pady=(0, 10))
+        for card_body in (source_frame, product_frame, timing_frame, options_frame, status_frame):
+            self._apply_card_styles(card_body)
+
+        # -- Tab 2: Advanced ------------------------------------------------
+        perf_card, performance_frame = self._create_card(advanced, "Performance & Memory Limits")
+        perf_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=(0, 10))
         for col in (0, 1):
             performance_frame.columnconfigure(col, weight=1)
-        ttk.Label(performance_frame, text="Download Workers").grid(row=0, column=0, sticky="w")
+        ttk.Label(performance_frame, text="Download Workers", style="Field.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Spinbox(performance_frame, from_=1, to=4, textvariable=self.download_workers_var, width=8).grid(
-            row=1, column=0, sticky="ew", padx=(0, 8), pady=(2, 10)
+            row=1, column=0, sticky="ew", padx=(0, 8), pady=(2, 8)
         )
-        ttk.Label(performance_frame, text="Dask Workers").grid(row=0, column=1, sticky="w")
+        ttk.Label(performance_frame, text="Dask Workers", style="Field.TLabel").grid(row=0, column=1, sticky="w")
         ttk.Spinbox(performance_frame, from_=1, to=2, textvariable=self.dask_workers_var, width=8).grid(
-            row=1, column=1, sticky="ew", pady=(2, 10)
+            row=1, column=1, sticky="ew", pady=(2, 8)
         )
-        ttk.Label(performance_frame, text="Dask Chunk Size").grid(row=2, column=0, sticky="w")
+        ttk.Label(performance_frame, text="Dask Chunk Size", style="Field.TLabel").grid(row=2, column=0, sticky="w")
         ttk.Combobox(
             performance_frame,
             textvariable=self.chunk_var,
             values=DASK_CHUNK_CHOICES,
             state="readonly",
-        ).grid(row=3, column=0, sticky="ew", padx=(0, 8), pady=(2, 0))
-        ttk.Label(performance_frame, text="RAM Limit GiB").grid(row=2, column=1, sticky="w")
+        ).grid(row=3, column=0, sticky="ew", padx=(0, 8), pady=(2, 8))
+        ttk.Label(performance_frame, text="RAM Limit (GiB)", style="Field.TLabel").grid(row=2, column=1, sticky="w")
         ttk.Spinbox(performance_frame, from_=1, to=64, increment=0.5, textvariable=self.ram_limit_var, width=8).grid(
-            row=3, column=1, sticky="ew", pady=(2, 0)
+            row=3, column=1, sticky="ew", pady=(2, 8)
         )
-        ttk.Label(performance_frame, text="Max PNG Pixels").grid(row=4, column=0, sticky="w")
+        ttk.Label(performance_frame, text="Max Safe PNG Pixels", style="Field.TLabel").grid(row=4, column=0, sticky="w")
         ttk.Spinbox(
             performance_frame,
             from_=1_000_000,
@@ -9735,21 +12118,29 @@ class HimawariProcessorApp:
             increment=1_000_000,
             textvariable=self.max_safe_png_pixels_var,
             width=12,
-        ).grid(row=5, column=0, sticky="ew", padx=(0, 8), pady=(2, 0))
-        # Auto-detect performance row: a preset chooser (Safe / Balanced / Best
-        # Performance) + Apply + Detect Now + Reset.  The label below shows the
-        # recommended values for the *current* product and map view, so the
-        # user always knows what "recommended" means.
-        # Status label var must exist *before* the chooser and buttons, because
-        # the chooser binds _refresh_performance_tab to its selection event and
-        # the Reset button calls _apply_performance_recommendation which calls
-        # _refresh_performance_tab at the end. Both can fire on the same idle
-        # tick that builds the widgets.
-        self.performance_status_var = tk.StringVar(value="")
-        ttk.Label(performance_frame, text="Recommended preset").grid(
-            row=4, column=0, sticky="w", padx=(0, 8), pady=(10, 0)
+        ).grid(row=5, column=0, sticky="ew", padx=(0, 8), pady=(2, 8))
+        ttk.Label(performance_frame, text="Max Flat-Map Pixels (0 = auto)", style="Field.TLabel").grid(
+            row=4, column=1, sticky="w"
         )
-        self.performance_preset_var = tk.StringVar(value=PERFORMANCE_PRESETS[1])
+        ttk.Spinbox(
+            performance_frame,
+            from_=0,
+            to=FLAT_MAP_BUDGET_MAX,
+            increment=10_000_000,
+            textvariable=self.max_flat_pixels_var,
+            width=12,
+        ).grid(row=5, column=1, sticky="ew", pady=(2, 8))
+
+        ttk.Separator(performance_frame, orient="horizontal").grid(
+            row=6, column=0, columnspan=2, sticky="ew", pady=(2, 8)
+        )
+        if not hasattr(self, "performance_status_var"):
+            self.performance_status_var = tk.StringVar(value="")
+        ttk.Label(performance_frame, text="Auto-Tune Preset", style="Field.TLabel").grid(
+            row=7, column=0, sticky="w", padx=(0, 8)
+        )
+        if not hasattr(self, "performance_preset_var"):
+            self.performance_preset_var = tk.StringVar(value=PERFORMANCE_PRESETS[1])
         self.performance_preset_box = ttk.Combobox(
             performance_frame,
             textvariable=self.performance_preset_var,
@@ -9757,15 +12148,14 @@ class HimawariProcessorApp:
             state="readonly",
             width=14,
         )
-        self.performance_preset_box.grid(row=4, column=1, sticky="ew", pady=(10, 0))
+        self.performance_preset_box.grid(row=7, column=1, sticky="ew")
         self.performance_preset_box.bind(
             "<<ComboboxSelected>>", lambda _event: self._refresh_performance_tab()
         )
         perf_buttons_row = ttk.Frame(performance_frame)
-        perf_buttons_row.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(6, 0))
-        perf_buttons_row.columnconfigure(0, weight=1)
-        perf_buttons_row.columnconfigure(1, weight=1)
-        perf_buttons_row.columnconfigure(2, weight=1)
+        perf_buttons_row.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(8, 4))
+        for col in (0, 1, 2):
+            perf_buttons_row.columnconfigure(col, weight=1)
         self.safe_perf_button = ttk.Button(
             perf_buttons_row,
             text="Apply Preset",
@@ -9783,149 +12173,212 @@ class HimawariProcessorApp:
         self.performance_reset_button = ttk.Button(
             perf_buttons_row,
             text="Reset to Recommended",
-            command=self._apply_performance_recommendation(
-                # Reset always uses the context-aware "Balanced" preset which
-                # is what "Detect Now" surfaces, so hand-tweaks revert to the
-                # safe-ish middle ground rather than e.g. "Best" on a 4 GB box.
-                "balanced"
-            ),
+            command=lambda: self._apply_performance_recommendation("balanced"),
         )
         self.performance_reset_button.grid(row=0, column=2, sticky="ew", padx=(4, 0))
 
         self.performance_status_label = ttk.Label(
             performance_frame,
             textvariable=self.performance_status_var,
-            style="Status.TLabel",
-            wraplength=520,
+            style="Muted.TLabel",
+            wraplength=460,
             justify="left",
         )
         self.performance_status_label.grid(
-            row=6, column=0, columnspan=2, sticky="ew", pady=(4, 0)
+            row=9, column=0, columnspan=2, sticky="ew", pady=(4, 8)
         )
-        # Compatibility attribute: the old "safe_perf_button" / "best_perf_button"
-        # names are referenced by _set_running() (so all three buttons get
-        # disabled while a run is in progress). The new "Detect Now" and "Reset
-        # to Recommended" buttons are not toggle-related and stay enabled.
-        # _set_running already enumerates safe_perf_button / best_perf_button
-        # explicitly, so the old name binding keeps them disabled during runs.
+        self._bind_dynamic_wraplength(self.performance_status_label, performance_frame, margin=34)
+
+        ttk.Separator(performance_frame, orient="horizontal").grid(
+            row=10, column=0, columnspan=2, sticky="ew", pady=(2, 8)
+        )
         self.gpu_check = ttk.Checkbutton(
             performance_frame,
-            text="Use GPU (Experimental)",
+            text="Use GPU (Experimental CuPy)",
             variable=self.gpu_acceleration_var,
             command=self._toggle_gpu_acceleration,
         )
-        self.gpu_check.grid(row=7, column=0, sticky="w", pady=(10, 0))
+        self.gpu_check.grid(row=11, column=0, sticky="w")
         self.gpu_fix_button = ttk.Button(
             performance_frame,
             text="GPU Fix",
             command=self._open_gpu_environment_fix,
         )
-        self.gpu_fix_button.grid(row=7, column=1, sticky="ew", pady=(10, 0))
+        self.gpu_fix_button.grid(row=11, column=1, sticky="ew")
 
-        paths_frame = ttk.LabelFrame(advanced, text="Paths and Resampling", style="Section.TLabelframe")
-        paths_frame.grid(row=0, column=1, sticky="nsew", padx=(8, 0), pady=(0, 10))
+        # Right card: Projection, Quality & Paths
+        paths_card, paths_frame = self._create_card(advanced, "Projection, Quality & Folders")
+        paths_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=(0, 10))
         paths_frame.columnconfigure(0, weight=1)
         paths_frame.columnconfigure(1, weight=1)
-        ttk.Label(paths_frame, text="Resampler").grid(row=0, column=0, sticky="w")
-        ttk.Combobox(
-            paths_frame,
-            textvariable=self.resampler_var,
-            values=("native", "nearest"),
-            state="readonly",
-        ).grid(row=1, column=0, columnspan=2, sticky="ew", pady=(2, 10))
 
-        ttk.Label(paths_frame, text="Map View").grid(row=2, column=0, sticky="w")
+        ttk.Label(paths_frame, text="Map View", style="Field.TLabel").grid(row=0, column=0, sticky="w")
         self.map_view_box = ttk.Combobox(
             paths_frame,
             textvariable=self.map_view_var,
             values=("native", "flat"),
             state="readonly",
         )
-        self.map_view_box.grid(row=3, column=0, sticky="ew", padx=(0, 8), pady=(2, 8))
-        ttk.Label(paths_frame, text="Flat Resolution Deg").grid(row=2, column=1, sticky="w")
-        ttk.Entry(paths_frame, textvariable=self.flat_resolution_var).grid(
-            row=3, column=1, sticky="ew", pady=(2, 8)
-        )
+        self.map_view_box.grid(row=1, column=0, sticky="ew", padx=(0, 8), pady=(2, 8))
+        self.map_view_box.bind("<<ComboboxSelected>>", lambda _event: self._refresh_mode_state())
 
-        ttk.Label(paths_frame, text="Flat Min/Max Lat").grid(row=4, column=0, sticky="w")
+        ttk.Label(paths_frame, text="Resampler (Native Grid)", style="Field.TLabel").grid(row=0, column=1, sticky="w")
+        ttk.Combobox(
+            paths_frame,
+            textvariable=self.resampler_var,
+            values=("native", "nearest"),
+            state="readonly",
+        ).grid(row=1, column=1, sticky="ew", pady=(2, 8))
+
+        quality_choices = (
+            CUSTOM_QUALITY_LABEL,
+            *[name for name in output_quality_names() if name != CUSTOM_QUALITY_LABEL],
+        )
+        ttk.Label(paths_frame, text="Flat-Map Quality Preset", style="Field.TLabel").grid(row=2, column=0, sticky="w")
+        self.output_quality_box = ttk.Combobox(
+            paths_frame,
+            textvariable=self.output_quality_var,
+            values=quality_choices,
+            state="readonly",
+        )
+        self.output_quality_box.grid(row=3, column=0, sticky="ew", padx=(0, 8), pady=(2, 8))
+        self.output_quality_box.bind("<<ComboboxSelected>>", lambda _event: self._on_quality_preset_selected())
+
+        ttk.Label(paths_frame, text="Flat Resolution (deg/px)", style="Field.TLabel").grid(row=2, column=1, sticky="w")
+        res_interp_row = ttk.Frame(paths_frame)
+        res_interp_row.grid(row=3, column=1, sticky="ew", pady=(2, 8))
+        res_interp_row.columnconfigure(0, weight=1)
+        res_interp_row.columnconfigure(1, weight=1)
+        self.flat_resolution_entry = ttk.Entry(res_interp_row, textvariable=self.flat_resolution_var, width=8)
+        self.flat_resolution_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.flat_interpolation_box = ttk.Combobox(
+            res_interp_row,
+            textvariable=self.flat_interpolation_var,
+            values=("bilinear", "nearest"),
+            state="readonly",
+            width=9,
+        )
+        self.flat_interpolation_box.grid(row=0, column=1, sticky="ew")
+
+        ttk.Label(paths_frame, text="Flat Min / Max Latitude", style="Field.TLabel").grid(row=4, column=0, sticky="w")
         flat_lat_row = ttk.Frame(paths_frame)
         flat_lat_row.grid(row=5, column=0, sticky="ew", padx=(0, 8), pady=(2, 8))
         flat_lat_row.columnconfigure(0, weight=1)
         flat_lat_row.columnconfigure(1, weight=1)
         ttk.Entry(flat_lat_row, textvariable=self.flat_min_lat_var, width=8).grid(row=0, column=0, sticky="ew")
         ttk.Entry(flat_lat_row, textvariable=self.flat_max_lat_var, width=8).grid(
-            row=0, column=1, sticky="ew", padx=(8, 0)
+            row=0, column=1, sticky="ew", padx=(6, 0)
         )
-        ttk.Label(paths_frame, text="Flat Min/Max Lon").grid(row=4, column=1, sticky="w")
+        ttk.Label(paths_frame, text="Flat Min / Max Longitude", style="Field.TLabel").grid(row=4, column=1, sticky="w")
         flat_lon_row = ttk.Frame(paths_frame)
         flat_lon_row.grid(row=5, column=1, sticky="ew", pady=(2, 8))
         flat_lon_row.columnconfigure(0, weight=1)
         flat_lon_row.columnconfigure(1, weight=1)
         ttk.Entry(flat_lon_row, textvariable=self.flat_min_lon_var, width=8).grid(row=0, column=0, sticky="ew")
         ttk.Entry(flat_lon_row, textvariable=self.flat_max_lon_var, width=8).grid(
-            row=0, column=1, sticky="ew", padx=(8, 0)
+            row=0, column=1, sticky="ew", padx=(6, 0)
         )
 
-        ttk.Label(paths_frame, text="Output Filename Template").grid(row=6, column=0, columnspan=2, sticky="w")
+        ttk.Label(paths_frame, text="Output Filename Template", style="Field.TLabel").grid(
+            row=6, column=0, columnspan=2, sticky="w"
+        )
         ttk.Entry(paths_frame, textvariable=self.output_template_var).grid(
             row=7, column=0, columnspan=2, sticky="ew", pady=(2, 8)
         )
 
-        ttk.Label(paths_frame, text="Output Folder").grid(row=8, column=0, columnspan=2, sticky="w")
+        ttk.Label(paths_frame, text="Output Folder", style="Field.TLabel").grid(
+            row=8, column=0, columnspan=2, sticky="w"
+        )
         ttk.Entry(paths_frame, textvariable=self.output_dir_var, state="readonly").grid(
             row=9, column=0, columnspan=2, sticky="ew", pady=(2, 8)
         )
-        ttk.Label(paths_frame, text="Temp Folder").grid(row=10, column=0, columnspan=2, sticky="w")
+        ttk.Label(paths_frame, text="Temp / Download Cache Folder", style="Field.TLabel").grid(
+            row=10, column=0, columnspan=2, sticky="w"
+        )
         ttk.Entry(paths_frame, textvariable=self.temp_dir_var, state="readonly").grid(
             row=11, column=0, columnspan=2, sticky="ew", pady=(2, 8)
         )
+        folder_btns = ttk.Frame(paths_frame)
+        folder_btns.grid(row=12, column=0, columnspan=2, sticky="ew")
+        for col in (0, 1, 2):
+            folder_btns.columnconfigure(col, weight=1)
         self.choose_output_button = ttk.Button(
-            paths_frame,
-            text="Choose Output Folder",
+            folder_btns,
+            text="Output Folder...",
             command=self._choose_output_dir,
         )
-        self.choose_output_button.grid(row=12, column=0, sticky="ew", padx=(0, 8), pady=(2, 8))
+        self.choose_output_button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
         self.choose_temp_button = ttk.Button(
-            paths_frame,
-            text="Choose Temp Folder",
+            folder_btns,
+            text="Temp Folder...",
             command=self._choose_temp_dir,
         )
-        self.choose_temp_button.grid(row=12, column=1, sticky="ew", pady=(2, 8))
+        self.choose_temp_button.grid(row=0, column=1, sticky="ew", padx=4)
         self.open_temp_button = ttk.Button(
-            paths_frame,
-            text="Open Temp Folder",
+            folder_btns,
+            text="Open Temp",
             command=self._open_temp_folder,
         )
-        self.open_temp_button.grid(row=13, column=0, columnspan=2, sticky="ew", pady=(2, 0))
+        self.open_temp_button.grid(row=0, column=2, sticky="ew", padx=(4, 0))
 
-        preset_frame = ttk.LabelFrame(advanced, text="Custom Presets", style="Section.TLabelframe")
-        preset_frame.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
-        preset_frame.columnconfigure(0, weight=1)
-        self.custom_preset_var = tk.StringVar(value="")
-        self.custom_preset_box = ttk.Combobox(
-            preset_frame,
-            textvariable=self.custom_preset_var,
-            values=tuple(self.custom_presets),
+        ttk.Separator(paths_frame, orient="horizontal").grid(
+            row=13, column=0, columnspan=2, sticky="ew", pady=(8, 6)
         )
-        self.custom_preset_box.grid(row=0, column=0, sticky="ew", padx=(0, 8))
-        ttk.Button(preset_frame, text="Load", command=self._load_custom_preset).grid(row=0, column=1, padx=(0, 8))
-        ttk.Button(preset_frame, text="Save Current", command=self._save_custom_preset).grid(
-            row=0, column=2, padx=(0, 8)
+        cache_top = ttk.Frame(paths_frame)
+        cache_top.grid(row=14, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        cache_top.columnconfigure(0, weight=1)
+        ttk.Label(cache_top, text="Max Temp Cache (GiB, 0 = unlimited)", style="Field.TLabel").grid(
+            row=0, column=0, sticky="w"
         )
-        ttk.Button(preset_frame, text="Delete", command=self._delete_custom_preset).grid(row=0, column=3)
+        ttk.Spinbox(
+            cache_top,
+            from_=0,
+            to=200,
+            increment=1,
+            textvariable=self.max_temp_cache_gb_var,
+            width=7,
+        ).grid(row=0, column=1, sticky="e")
 
-        area_frame = ttk.LabelFrame(advanced, text="Output Region (Area Preset)", style="Section.TLabelframe")
-        area_frame.grid(row=1, column=0, columnspan=2, sticky="ew")
-        area_frame.columnconfigure(0, weight=1)
         ttk.Label(
-            area_frame,
-            text="Pick a region to frame the output. Regional presets and 'Full Disk (flat map)' "
-            "switch to the flat map and fill the bounds; 'Full Disk (native)' uses the round-Earth "
-            "view (and turns off Zoom Earth styling, which is flat-only).",
-            style="Status.TLabel",
-            wraplength=520,
+            paths_frame,
+            textvariable=self.temp_cache_summary_var,
+            style="Muted.TLabel",
+            wraplength=440,
             justify="left",
-        ).grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        ).grid(row=15, column=0, columnspan=2, sticky="w", pady=(0, 6))
+
+        cache_btns = ttk.Frame(paths_frame)
+        cache_btns.grid(row=16, column=0, columnspan=2, sticky="ew")
+        cache_btns.columnconfigure(0, weight=1)
+        cache_btns.columnconfigure(1, weight=1)
+        self.refresh_cache_button = ttk.Button(
+            cache_btns,
+            text="Refresh Cache Size",
+            style="Small.TButton",
+            command=self._refresh_temp_cache_summary,
+        )
+        self.refresh_cache_button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self.clear_cache_button = ttk.Button(
+            cache_btns,
+            text="Clear Temp Cache",
+            style="Small.TButton",
+            command=self._clear_temp_cache_action,
+        )
+        self.clear_cache_button.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+
+        area_card, area_frame = self._create_card(advanced, "Output Region (Area Preset)")
+        area_card.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        area_frame.columnconfigure(0, weight=1)
+        area_desc = ttk.Label(
+            area_frame,
+            text="Pick a named region to frame the output, or drag a custom crop on the interactive mini-map. "
+            "Regional presets switch to flat map and fill bounds; 'Full Disk (native)' uses the round-Earth view.",
+            style="Muted.TLabel",
+            wraplength=920,
+            justify="left",
+        )
+        area_desc.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 6))
+        self._bind_dynamic_wraplength(area_desc, area_frame, margin=34)
         self.area_preset_box = ttk.Combobox(
             area_frame,
             textvariable=self.area_preset_var,
@@ -9934,7 +12387,28 @@ class HimawariProcessorApp:
         )
         self.area_preset_box.grid(row=1, column=0, sticky="ew", padx=(0, 8))
         self.area_preset_box.bind("<<ComboboxSelected>>", lambda _event: self._apply_area_preset())
-        ttk.Button(area_frame, text="Apply Region", command=self._apply_area_preset).grid(row=1, column=1)
+        ttk.Button(area_frame, text="Apply Region", command=self._apply_area_preset).grid(
+            row=1, column=1, padx=(0, 6)
+        )
+        ttk.Button(area_frame, text="Interactive Map...", command=self._open_region_picker).grid(row=1, column=2)
+
+        preset_card, preset_frame = self._create_card(advanced, "Saved Custom Presets")
+        preset_card.grid(row=2, column=0, columnspan=2, sticky="ew")
+        preset_frame.columnconfigure(0, weight=1)
+        self.custom_preset_var = tk.StringVar(value="")
+        self.custom_preset_box = ttk.Combobox(
+            preset_frame,
+            textvariable=self.custom_preset_var,
+            values=tuple(self.custom_presets),
+        )
+        self.custom_preset_box.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        ttk.Button(preset_frame, text="Load", command=self._load_custom_preset).grid(row=0, column=1, padx=(0, 6))
+        ttk.Button(preset_frame, text="Save Current", command=self._save_custom_preset).grid(
+            row=0, column=2, padx=(0, 6)
+        )
+        ttk.Button(preset_frame, text="Delete", command=self._delete_custom_preset).grid(row=0, column=3)
+        for card_body in (performance_frame, paths_frame, area_frame, preset_frame):
+            self._apply_card_styles(card_body)
         self._refresh_path_fields()
         self._path_controls = (
             self.choose_output_button,
@@ -9948,91 +12422,131 @@ class HimawariProcessorApp:
         self._refresh_ui_mode()
         self.notebook.select(0)
 
-        self.log_frame = ttk.Frame(self.main_pane, padding=(0, 4, 0, 0))
+        # -- Activity Log & Progress Pane -----------------------------------
+        self.log_frame = ttk.Frame(self.main_pane, padding=(0, 6, 0, 0))
         self.log_frame.columnconfigure(0, weight=1)
         self.log_frame.rowconfigure(1, weight=1)
         self.main_pane.add(self.log_frame, weight=1)
 
-        progress = ttk.Progressbar(self.log_frame, variable=self.progress_var, maximum=100)
-        progress.grid(row=0, column=0, sticky="ew", pady=(0, 6))
-        ttk.Label(self.log_frame, textvariable=self.status_var).grid(row=0, column=1, sticky="e", padx=(10, 0))
-        ttk.Label(self.log_frame, textvariable=self.phase_var).grid(
-            row=0,
-            column=2,
-            sticky="e",
-            padx=(10, 0),
+        status_strip = ttk.Frame(self.log_frame)
+        status_strip.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        status_strip.columnconfigure(1, weight=1)
+        ttk.Label(status_strip, text="Activity Log", style="CardTitle.TLabel").grid(
+            row=0, column=0, sticky="w", padx=(0, 12)
         )
+        progress = ttk.Progressbar(status_strip, variable=self.progress_var, maximum=100)
+        progress.grid(row=0, column=1, sticky="ew")
+        ttk.Label(status_strip, textvariable=self.status_var, style="StatusStrong.TLabel").grid(
+            row=0, column=2, sticky="e", padx=(12, 0)
+        )
+        ttk.Label(status_strip, textvariable=self.phase_var, style="Phase.TLabel").grid(
+            row=0, column=3, sticky="e", padx=(10, 8)
+        )
+        ttk.Button(
+            status_strip, text="Clear", style="Small.TButton", command=self._clear_log_widget
+        ).grid(row=0, column=4, sticky="e")
 
-        self.log_text = tk.Text(self.log_frame, height=16, wrap="word", state="disabled")
-        self.log_text.grid(row=1, column=0, columnspan=3, sticky="nsew")
+        self.log_text = tk.Text(self.log_frame, height=10, wrap="word", state="disabled")
+        style_text_widget(self.log_text, "log")
+        self.log_text.grid(row=1, column=0, sticky="nsew")
         scroll = ttk.Scrollbar(self.log_frame, orient="vertical", command=self.log_text.yview)
-        scroll.grid(row=1, column=3, sticky="ns")
+        scroll.grid(row=1, column=1, sticky="ns")
         self.log_text.configure(yscrollcommand=scroll.set)
         self._flush_pending_log_messages()
 
-        buttons = ttk.Frame(self.root, padding=(16, 0, 16, 16))
-        buttons.grid(row=2, column=0, sticky="ew")
+        # -- Grouped Bottom Action Toolbar ----------------------------------
+        buttons = ttk.Frame(self.root, padding=(14, 4, 14, 12))
+        buttons.grid(row=3, column=0, sticky="ew")
         buttons.columnconfigure(0, weight=1)
-        buttons.columnconfigure(8, weight=1)
-        self.start_button = ttk.Button(buttons, text="Start Processing", command=self._start, style="Primary.TButton")
-        self.start_button.grid(row=0, column=1, padx=(0, 8))
-        self.stop_button = ttk.Button(buttons, text="Stop", command=self._stop_current_task)
-        self.stop_button.grid(row=0, column=2, padx=(0, 8))
-        self.open_output_button = ttk.Button(buttons, text="Open Outputs", command=self._open_output_folder)
-        self.open_output_button.grid(
-            row=0, column=3, padx=(0, 8)
+
+        primary_bar = ttk.Frame(buttons)
+        primary_bar.grid(row=0, column=0, sticky="ew")
+        primary_bar.columnconfigure(8, weight=1)
+
+        self.start_button = ttk.Button(
+            primary_bar, text="▶  Start Processing", command=self._start, style="Primary.TButton"
         )
-        self.check_env_button = ttk.Button(buttons, text="Check Env", command=self._open_environment_check)
-        self.check_env_button.grid(
-            row=1, column=1, padx=(0, 8), pady=(8, 0)
+        self.start_button.grid(row=0, column=0, padx=(0, 6))
+        self.stop_button = ttk.Button(
+            primary_bar, text="■  Stop", command=self._stop_current_task, style="Danger.TButton"
         )
-        self.quick_fix_button = ttk.Button(buttons, text="Quick Fix", command=self._open_environment_fix)
-        self.quick_fix_button.grid(
-            row=1, column=2, padx=(0, 8), pady=(8, 0)
-        )
-        self.auto_fix_button = ttk.Button(buttons, text="Auto Fix", command=self._open_environment_auto_fix)
-        self.auto_fix_button.grid(row=1, column=3, padx=(0, 8), pady=(8, 0))
-        self.open_last_button = ttk.Button(buttons, text="Open Last", command=self._open_last_output)
-        self.open_last_button.grid(row=0, column=4, padx=(0, 8))
-        self.copy_paths_button = ttk.Button(buttons, text="Copy Paths", command=self._copy_output_paths)
-        self.copy_paths_button.grid(row=0, column=5, padx=(0, 8))
-        self.copy_error_button = ttk.Button(buttons, text="Copy Error", command=self._copy_error_report)
-        self.copy_error_button.grid(row=0, column=6, padx=(0, 8))
-        self.copy_log_button = ttk.Button(buttons, text="Copy Log", command=self._copy_current_log)
-        self.copy_log_button.grid(row=0, column=7, padx=(0, 8))
-        ttk.Button(buttons, text="Close", command=self._terminate_app).grid(row=0, column=9)
-        self.copy_settings_button = ttk.Button(buttons, text="Copy Settings", command=self._copy_last_settings)
-        self.copy_settings_button.grid(row=1, column=4, padx=(0, 8), pady=(8, 0))
-        self.update_app_button = ttk.Button(buttons, text="Update App", command=self._update_from_github)
-        self.update_app_button.grid(row=1, column=5, padx=(0, 8), pady=(8, 0))
-        self.help_button = ttk.Button(buttons, text="Help (?)", command=self._open_help_window)
-        self.help_button.grid(row=1, column=6, padx=(0, 8), pady=(8, 0))
-        self.preview_button = ttk.Button(buttons, text="Quick Look", command=self._start_preview)
-        self.preview_button.grid(row=1, column=7, padx=(0, 8), pady=(8, 0))
-        self.pick_region_button = ttk.Button(buttons, text="Pick Region", command=self._open_region_picker)
-        self.pick_region_button.grid(row=2, column=1, padx=(0, 8), pady=(8, 0))
-        self.test_host_button = ttk.Button(buttons, text="Test Data Host", command=self._start_connectivity_check)
-        self.test_host_button.grid(row=2, column=2, padx=(0, 8), pady=(8, 0))
+        self.stop_button.grid(row=0, column=1, padx=(0, 10))
+        self.preview_button = ttk.Button(primary_bar, text="Quick Look", command=self._start_preview)
+        self.preview_button.grid(row=0, column=2, padx=(0, 5))
         self.true_color_set_button = ttk.Button(
-            buttons, text="3 TC Styles", command=self._start_true_color_set
+            primary_bar, text="3 TC Styles", command=self._start_true_color_set
         )
-        self.true_color_set_button.grid(row=2, column=3, padx=(0, 8), pady=(8, 0))
+        self.true_color_set_button.grid(row=0, column=3, padx=(0, 5))
+        self.pick_region_button = ttk.Button(primary_bar, text="Pick Region", command=self._open_region_picker)
+        self.pick_region_button.grid(row=0, column=4, padx=(0, 5))
+        self.compare_button = ttk.Button(primary_bar, text="Compare", command=self._open_style_compare)
+        self.compare_button.grid(row=0, column=5, padx=(0, 5))
+        self.batch_button = ttk.Button(primary_bar, text="Batch...", command=self._open_batch_queue_dialog)
+        self.batch_button.grid(row=0, column=6, padx=(0, 5))
+        self.watch_button = ttk.Button(primary_bar, text="Watch Live...", command=self._open_watch_dialog)
+        self.watch_button.grid(row=0, column=7, padx=(0, 5))
+
+        self.open_output_button = ttk.Button(primary_bar, text="Open Outputs", command=self._open_output_folder)
+        self.open_output_button.grid(row=0, column=9, padx=(6, 0))
+        self.open_last_button = ttk.Button(primary_bar, text="Open Last", command=self._open_last_output)
+        self.open_last_button.grid(row=0, column=10, padx=(6, 0))
+        ttk.Button(primary_bar, text="Close", command=self._terminate_app).grid(row=0, column=11, padx=(10, 0))
+
+        secondary_bar = ttk.Frame(buttons)
+        secondary_bar.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        secondary_bar.columnconfigure(4, weight=1)
+
+        self.check_env_button = ttk.Button(
+            secondary_bar, text="Check Env", style="Small.TButton", command=self._open_environment_check
+        )
+        self.check_env_button.grid(row=0, column=0, padx=(0, 5))
+        self.quick_fix_button = ttk.Button(
+            secondary_bar, text="Quick Fix", style="Small.TButton", command=self._open_environment_fix
+        )
+        self.quick_fix_button.grid(row=0, column=1, padx=(0, 5))
+        self.auto_fix_button = ttk.Button(
+            secondary_bar, text="Auto Fix", style="Small.TButton", command=self._open_environment_auto_fix
+        )
+        self.auto_fix_button.grid(row=0, column=2, padx=(0, 5))
+        self.test_host_button = ttk.Button(
+            secondary_bar, text="Test Data Host", style="Small.TButton", command=self._start_connectivity_check
+        )
+        self.test_host_button.grid(row=0, column=3, padx=(0, 5))
+
+        self.copy_paths_button = ttk.Button(
+            secondary_bar, text="Copy Paths", style="Small.TButton", command=self._copy_output_paths
+        )
+        self.copy_paths_button.grid(row=0, column=5, padx=(5, 0))
+        self.copy_log_button = ttk.Button(
+            secondary_bar, text="Copy Log", style="Small.TButton", command=self._copy_current_log
+        )
+        self.copy_log_button.grid(row=0, column=6, padx=(5, 0))
+        self.copy_error_button = ttk.Button(
+            secondary_bar, text="Copy Error", style="Small.TButton", command=self._copy_error_report
+        )
+        self.copy_error_button.grid(row=0, column=7, padx=(5, 0))
+        self.copy_settings_button = ttk.Button(
+            secondary_bar, text="Copy Settings", style="Small.TButton", command=self._copy_last_settings
+        )
+        self.copy_settings_button.grid(row=0, column=8, padx=(5, 0))
+
         self._install_tooltips()
         self._refresh_mode_state()
+        self._refresh_temp_cache_summary()
         self._configure_main_split()
 
     def _build_recent_runs_tab(self, recent: ttk.Frame) -> None:
         recent.rowconfigure(0, weight=1)
-        recent.columnconfigure(0, weight=1)
-        recent.columnconfigure(1, weight=1)
+        recent.columnconfigure(0, weight=3)
+        recent.columnconfigure(1, weight=2)
 
-        list_frame = ttk.LabelFrame(recent, text="Run History", style="Section.TLabelframe")
-        list_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 8), pady=(0, 10))
+        list_card, list_frame = self._create_card(recent, "Run History")
+        list_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=(0, 10))
         list_frame.rowconfigure(0, weight=1)
         list_frame.columnconfigure(0, weight=1)
 
         columns = ("started", "status", "mode", "product", "output")
-        self.recent_tree = ttk.Treeview(list_frame, columns=columns, show="headings", height=10)
+        self.recent_tree = ttk.Treeview(list_frame, columns=columns, show="headings", height=11)
         headings = {
             "started": "Started",
             "status": "Status",
@@ -10040,54 +12554,67 @@ class HimawariProcessorApp:
             "product": "Product",
             "output": "Main Output",
         }
-        widths = {"started": 140, "status": 80, "mode": 95, "product": 190, "output": 260}
+        widths = {"started": 135, "status": 76, "mode": 90, "product": 175, "output": 210}
         for column in columns:
             self.recent_tree.heading(column, text=headings[column])
-            self.recent_tree.column(column, width=widths[column], anchor="w")
+            self.recent_tree.column(
+                column,
+                width=widths[column],
+                minwidth=64,
+                stretch=column in {"product", "output"},
+                anchor="w",
+            )
         self.recent_tree.grid(row=0, column=0, sticky="nsew")
         recent_scroll = ttk.Scrollbar(list_frame, orient="vertical", command=self.recent_tree.yview)
         recent_scroll.grid(row=0, column=1, sticky="ns")
-        self.recent_tree.configure(yscrollcommand=recent_scroll.set)
+        recent_xscroll = ttk.Scrollbar(list_frame, orient="horizontal", command=self.recent_tree.xview)
+        recent_xscroll.grid(row=1, column=0, sticky="ew")
+        self.recent_tree.configure(yscrollcommand=recent_scroll.set, xscrollcommand=recent_xscroll.set)
         self.recent_tree.bind("<<TreeviewSelect>>", lambda _event: self._select_recent_run())
 
         actions = ttk.Frame(list_frame)
-        actions.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        actions.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         for column in range(4):
             actions.columnconfigure(column, weight=1)
         ttk.Button(actions, text="Open Output", command=self._open_selected_recent_output).grid(
-            row=0, column=0, sticky="ew", padx=(0, 6), pady=(0, 6)
+            row=0, column=0, sticky="ew", padx=(0, 5), pady=(0, 5)
         )
         ttk.Button(actions, text="Open Folder", command=self._open_selected_recent_folder).grid(
-            row=0, column=1, sticky="ew", padx=(0, 6), pady=(0, 6)
+            row=0, column=1, sticky="ew", padx=(0, 5), pady=(0, 5)
         )
         ttk.Button(actions, text="Copy Paths", command=self._copy_selected_recent_paths).grid(
-            row=0, column=2, sticky="ew", padx=(0, 6), pady=(0, 6)
+            row=0, column=2, sticky="ew", padx=(0, 5), pady=(0, 5)
         )
         ttk.Button(actions, text="Copy Error", command=self._copy_selected_recent_error).grid(
-            row=0, column=3, sticky="ew", pady=(0, 6)
+            row=0, column=3, sticky="ew", pady=(0, 5)
         )
         ttk.Button(actions, text="Open Log", command=self._open_selected_recent_log).grid(
-            row=1, column=0, sticky="ew", padx=(0, 6)
+            row=1, column=0, sticky="ew", padx=(0, 5)
         )
         ttk.Button(actions, text="Re-run Settings", command=self._rerun_selected_recent_settings).grid(
-            row=1, column=1, sticky="ew", padx=(0, 6)
+            row=1, column=1, sticky="ew", padx=(0, 5)
         )
         ttk.Button(actions, text="Refresh", command=self._refresh_recent_runs).grid(
-            row=1, column=2, sticky="ew", padx=(0, 6)
+            row=1, column=2, sticky="ew", padx=(0, 5)
         )
         ttk.Button(actions, text="Clear History", command=self._clear_recent_runs).grid(row=1, column=3, sticky="ew")
 
-        detail_frame = ttk.LabelFrame(recent, text="Details and Preview", style="Section.TLabelframe")
-        detail_frame.grid(row=0, column=1, sticky="nsew", padx=(8, 0), pady=(0, 10))
+        detail_card, detail_frame = self._create_card(recent, "Details & Output Preview")
+        detail_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=(0, 10))
         detail_frame.rowconfigure(0, weight=1)
         detail_frame.columnconfigure(0, weight=1)
-        self.recent_detail_text = tk.Text(detail_frame, height=12, wrap="word", state="disabled")
+        self.recent_detail_text = tk.Text(detail_frame, height=11, wrap="word", state="disabled")
+        style_text_widget(self.recent_detail_text, "plain")
         self.recent_detail_text.grid(row=0, column=0, sticky="nsew")
         detail_scroll = ttk.Scrollbar(detail_frame, orient="vertical", command=self.recent_detail_text.yview)
         detail_scroll.grid(row=0, column=1, sticky="ns")
         self.recent_detail_text.configure(yscrollcommand=detail_scroll.set)
-        self.preview_label = ttk.Label(detail_frame, text="Select a recent run to preview output.")
+        self.preview_label = ttk.Label(
+            detail_frame, text="Select a recent run to preview output.", style="Muted.TLabel"
+        )
         self.preview_label.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        self._apply_card_styles(list_frame)
+        self._apply_card_styles(detail_frame)
 
     def _set_text_widget(self, widget: tk.Text, text: str) -> None:
         widget.configure(state="normal")
@@ -10149,15 +12676,15 @@ class HimawariProcessorApp:
             self.preview_label.configure(text=preview.display_text(), image="")
             return
         try:
-            from PIL import Image, ImageTk
+            from PIL import ImageTk
 
-            with Image.open(path) as image:
-                image.thumbnail((360, 240))
-                self.preview_image = ImageTk.PhotoImage(image.copy())
+            thumb, _size = load_preview_thumbnail(path, (360, 240))
+            self.preview_image = ImageTk.PhotoImage(thumb)
+            thumb.close()
             self.preview_label.configure(text=preview.display_text(), image=self.preview_image, compound="top")
         except Exception as exc:
             self.preview_image = None
-            self.preview_label.configure(text=f"{preview.display_text()}\nPreview failed: {exc}", image="")
+            self.preview_label.configure(text=f"{preview.display_text()}\nPreview unavailable: {exc}", image="")
 
     def _open_selected_recent_output(self) -> None:
         record = self._selected_recent_run()
@@ -10298,6 +12825,10 @@ class HimawariProcessorApp:
         try:
             self.local_drop_label.drop_target_register(tkinterdnd2.DND_FILES)
             self.local_drop_label.dnd_bind("<<Drop>>", self._handle_local_file_drop)
+            url_entry = getattr(self, "url_entry", None)
+            if url_entry is not None and hasattr(url_entry, "drop_target_register"):
+                url_entry.drop_target_register(tkinterdnd2.DND_FILES)
+                url_entry.dnd_bind("<<Drop>>", self._handle_local_file_drop)
             self.local_drop_label.configure(text="Drop .DAT / .DAT.bz2 segment files here, or use Local Files...")
             self._append_log("Local drag/drop import is available.")
         except Exception as exc:
@@ -10311,6 +12842,8 @@ class HimawariProcessorApp:
         return [str(path) for path in parsed if str(path).strip()]
 
     def _handle_local_file_drop(self, event: tk.Event) -> str:
+        if getattr(self, "is_running", False):
+            return "break"
         paths = self._split_drop_paths(str(getattr(event, "data", "")))
         self._import_local_hsd_files(paths)
         return "break"
@@ -10341,6 +12874,8 @@ class HimawariProcessorApp:
         self.url_var.set(result.synthetic_url)
         self.auto_download_var.set(False)
         self.mode_var.set("Single Image")
+        if hasattr(self, "_refresh_mode_state"):
+            self._refresh_mode_state()
         self.status_var.set("Local files imported")
         setup_status = self._update_setup_status()
         self._write_current_settings()
@@ -10375,25 +12910,79 @@ class HimawariProcessorApp:
         if not choices:
             messagebox.showinfo("Choose scan", "No recent FLDK scans were found.")
             return
+        old = getattr(self, "_scan_choice_dialog", None)
+        if old is not None:
+            try:
+                old.destroy()
+            except Exception:  # noqa: BLE001
+                pass
         dialog = tk.Toplevel(self.root)
+        self._scan_choice_dialog = dialog
         dialog.title("Choose Recent FLDK Scan")
-        dialog.geometry("520x360")
+        dialog.geometry("560x440")
+        dialog.transient(self.root)
+        apply_window_background(dialog)
+        dialog.bind("<Escape>", lambda _e: dialog.destroy())
         dialog.columnconfigure(0, weight=1)
-        dialog.rowconfigure(0, weight=1)
-        listbox = tk.Listbox(dialog, height=12)
-        listbox.grid(row=0, column=0, sticky="nsew", padx=12, pady=12)
-        scrollbar = ttk.Scrollbar(dialog, orient="vertical", command=listbox.yview)
-        scrollbar.grid(row=0, column=1, sticky="ns", pady=12)
-        listbox.configure(yscrollcommand=scrollbar.set)
-        for choice in choices:
-            listbox.insert("end", choice.label)
-        listbox.selection_set(0)
+        dialog.rowconfigure(2, weight=1)
 
-        def use_selected() -> None:
+        header = ttk.Frame(dialog, style="Header.TFrame", padding=(16, 10))
+        header.grid(row=0, column=0, sticky="ew")
+        ttk.Label(
+            header,
+            text="Choose Recent FLDK Scan",
+            style="Header.TLabel",
+            font=(UI_FONT_FAMILY, 13, "bold"),
+        ).pack(anchor="w")
+        ttk.Label(
+            header,
+            text=f"{len(choices)} recent scan(s) available on NOAA AWS. Double-click or press Enter to select.",
+            style="HeaderSub.TLabel",
+        ).pack(anchor="w", pady=(1, 0))
+        ttk.Frame(dialog, style="HeaderAccent.TFrame", height=2).grid(row=1, column=0, sticky="ew")
+
+        body = ttk.Frame(dialog, padding=14)
+        body.grid(row=2, column=0, sticky="nsew")
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(1, weight=1)
+
+        filter_var = tk.StringVar(value="")
+        filter_row = ttk.Frame(body)
+        filter_row.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        filter_row.columnconfigure(1, weight=1)
+        ttk.Label(filter_row, text="Filter:", style="Field.TLabel").grid(row=0, column=0, padx=(0, 8))
+        filter_entry = ttk.Entry(filter_row, textvariable=filter_var)
+        filter_entry.grid(row=0, column=1, sticky="ew")
+
+        listbox = tk.Listbox(body, height=12)
+        style_text_widget(listbox, "plain")
+        listbox.grid(row=1, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(body, orient="vertical", command=listbox.yview)
+        scrollbar.grid(row=1, column=1, sticky="ns")
+        listbox.configure(yscrollcommand=scrollbar.set)
+
+        filtered_choices: list[RecentScanChoice] = list(choices)
+
+        def populate(*_args: object) -> None:
+            query = filter_var.get().strip().lower()
+            filtered_choices[:] = [c for c in choices if not query or query in c.label.lower()]
+            listbox.delete(0, "end")
+            for c in filtered_choices:
+                listbox.insert("end", c.label)
+            if filtered_choices:
+                listbox.selection_set(0)
+
+        filter_var.trace_add("write", populate)
+        populate()
+
+        def use_selected(_event: object = None) -> None:
             selection = listbox.curselection()
             if not selection:
                 return
-            choice = choices[int(selection[0])]
+            idx = int(selection[0])
+            if idx < 0 or idx >= len(filtered_choices):
+                return
+            choice = filtered_choices[idx]
             self.url_var.set(choice.url)
             self.status_var.set("FLDK scan selected")
             self._update_setup_status()
@@ -10401,12 +12990,22 @@ class HimawariProcessorApp:
             self._append_log(f"Selected FLDK scan URL: {choice.url}")
             dialog.destroy()
 
-        button_row = ttk.Frame(dialog)
-        button_row.grid(row=1, column=0, columnspan=2, sticky="ew", padx=12, pady=(0, 12))
+        button_row = ttk.Frame(body)
+        button_row.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
         button_row.columnconfigure(0, weight=1)
-        ttk.Button(button_row, text="Use Selected", command=use_selected).grid(row=0, column=1, padx=(0, 8))
+        ttk.Button(button_row, text="Use Selected", style="Primary.TButton", command=use_selected).grid(
+            row=0, column=1, padx=(0, 8)
+        )
         ttk.Button(button_row, text="Cancel", command=dialog.destroy).grid(row=0, column=2)
-        listbox.bind("<Double-Button-1>", lambda _event: use_selected())
+        listbox.bind("<Double-Button-1>", use_selected)
+        dialog.bind("<Return>", use_selected)
+
+        def _cleanup_scan(event: tk.Event) -> None:
+            if event.widget is dialog and getattr(self, "_scan_choice_dialog", None) is dialog:
+                self._scan_choice_dialog = None
+
+        dialog.bind("<Destroy>", _cleanup_scan)
+        filter_entry.focus_set()
 
     def _install_setup_watchers(self) -> None:
         watched_vars = (
@@ -10453,9 +13052,55 @@ class HimawariProcessorApp:
             self.overlay_theme_var,
             self.map_label_color_var,
             self.night_boundary_color_var,
+            self.typhoon_tracks_var,
+            self.typhoon_color_var,
+            self.typhoon_source_var,
+            self.output_quality_var,
+            self.flat_interpolation_var,
+            self.max_flat_pixels_var,
+            self.timestamp_hud_var,
+            self.hud_tz_offset_var,
+            self.hud_position_var,
+            self.ir_colormap_var,
+            self.ir_colorbar_var,
+            self.image_quality_var,
+            self.export_aspect_var,
+            self.follow_typhoon_var,
+            self.follow_typhoon_span_var,
+            self.max_temp_cache_gb_var,
         )
         for watched_var in watched_vars:
-            watched_var.trace_add("write", lambda *_args: self._update_setup_status())
+            watched_var.trace_add("write", lambda *_args: self._schedule_setup_status_update())
+        self.flat_resolution_var.trace_add("write", lambda *_args: self._sync_quality_from_resolution_var())
+
+    def _schedule_setup_status_update(self) -> None:
+        """Debounced Setup Status refresh.
+
+        build_setup_status probes the output/temp folders on disk and builds
+        map projections, so running it synchronously on every keystroke (and
+        ~46 times in a row when a preset is loaded) made typing laggy and
+        hammered the disk. Coalesce bursts into one refresh.
+        """
+        if getattr(self, "_suppress_setup_trace", False) or getattr(self, "_closing", False):
+            return
+        pending = getattr(self, "_setup_status_after_id", None)
+        if pending:
+            try:
+                self.root.after_cancel(pending)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self._setup_status_after_id = self.root.after(
+                GUI_SETUP_STATUS_DEBOUNCE_MS, self._run_scheduled_setup_status
+            )
+        except Exception:  # noqa: BLE001 - root destroyed
+            self._setup_status_after_id = None
+
+    def _run_scheduled_setup_status(self) -> None:
+        self._setup_status_after_id = None
+        if getattr(self, "_closing", False):
+            return
+        self._update_setup_status()
 
     def _update_setup_status(self) -> SetupStatus:
         try:
@@ -10471,6 +13116,7 @@ class HimawariProcessorApp:
             setup_status = SetupStatus(False, (), (), (f"Invalid setup value: {exc}",))
             self.setup_status_var.set(setup_status.display_text())
             self.run_summary_var.set("")
+        self._refresh_readiness_pill(setup_status)
         return setup_status
 
     def _refresh_path_fields(self) -> None:
@@ -10484,10 +13130,21 @@ class HimawariProcessorApp:
             self._append_log(f"Could not save settings: {exc}")
 
     def _set_config_vars(self, config: ProcessorConfig) -> None:
+        # Suppress the per-variable Setup Status trace while bulk-loading; one
+        # refresh runs at the end.
+        self._suppress_setup_trace = True
+        try:
+            self._set_config_vars_unchecked(config)
+        finally:
+            self._suppress_setup_trace = False
+        self._refresh_mode_state()
+        self._update_setup_status()
+
+    def _set_config_vars_unchecked(self, config: ProcessorConfig) -> None:
         self.url_var.set(config.user_url)
         self.mode_var.set(config.mode)
         self.composite_var.set(config.composite_choice)
-        self.satellite_layer_var.set(config.satellite_layer_mode)
+        self.satellite_layer_var.set(normalized_satellite_layer_mode(config.satellite_layer_mode))
         self.hours_var.set(str(config.hours_back))
         self.interval_var.set(str(config.interval_minutes))
         self.fps_var.set(str(config.fps))
@@ -10527,31 +13184,43 @@ class HimawariProcessorApp:
         self.overlay_theme_var.set(config.overlay_theme)
         self.map_label_color_var.set(config.map_label_color)
         self.night_boundary_color_var.set(config.night_boundary_color)
-        self._refresh_mode_state()
-        self._update_setup_status()
+        self.typhoon_tracks_var.set(config.add_typhoon_tracks)
+        self.typhoon_color_var.set(config.typhoon_track_color)
+        self.typhoon_source_var.set(config.typhoon_data_source)
+        if hasattr(self, "output_quality_var"):
+            self.output_quality_var.set(output_quality_for_resolution(config.flat_resolution_deg))
+        if hasattr(self, "flat_interpolation_var"):
+            self.flat_interpolation_var.set(config.flat_map_interpolation)
+        if hasattr(self, "max_flat_pixels_var"):
+            self.max_flat_pixels_var.set(str(config.max_flat_map_pixels))
+        if hasattr(self, "timestamp_hud_var"):
+            self.timestamp_hud_var.set(config.add_timestamp_hud)
+        if hasattr(self, "hud_tz_offset_var"):
+            self.hud_tz_offset_var.set(f"{config.hud_tz_offset_hours:g}")
+        if hasattr(self, "hud_position_var"):
+            self.hud_position_var.set(config.hud_position)
+        if hasattr(self, "ir_colormap_var"):
+            self.ir_colormap_var.set(config.ir_colormap)
+        if hasattr(self, "ir_colorbar_var"):
+            self.ir_colorbar_var.set(config.add_ir_colorbar)
+        if hasattr(self, "image_quality_var"):
+            self.image_quality_var.set(str(config.image_quality))
+        if hasattr(self, "export_aspect_var"):
+            self.export_aspect_var.set(config.export_aspect_preset)
+        if hasattr(self, "follow_typhoon_var"):
+            self.follow_typhoon_var.set(config.follow_typhoon)
+        if hasattr(self, "follow_typhoon_span_var"):
+            self.follow_typhoon_span_var.set(f"{config.follow_typhoon_span_deg:g}")
+        if hasattr(self, "max_temp_cache_gb_var"):
+            self.max_temp_cache_gb_var.set(f"{config.max_temp_cache_gb:g}")
 
     def _apply_satellite_layer_defaults(self) -> None:
+        # Only the standard layer remains (live/HD were removed). Legacy values
+        # loaded from old settings/history simply collapse to "standard" and
+        # the user's projection/overlay choices are left untouched.
         mode = normalized_satellite_layer_mode(self.satellite_layer_var.get())
         if self.satellite_layer_var.get() != mode:
             self.satellite_layer_var.set(mode)
-        if mode in {"live", "hd"}:
-            self.composite_var.set("True Color Reproduction Image")
-            self.map_view_var.set("flat")
-            self.zoom_earth_style_var.set(True)
-            self.night_fallback_var.set(True)
-            self.night_fallback_mode_var.set("hybrid")
-            self.border_lines_var.set(True)
-            self.map_labels_var.set(True)
-            self.crosshair_var.set(False)
-            self.border_color_var.set(SATELLITE_LAYER_BORDER_COLOR)
-            self.border_width_var.set(str(satellite_layer_border_width(self.border_width_var.get())))
-            # Mirror the runtime clamping in layer_defaults_config so the GUI
-            # shows the same label size the run will actually use. Previously
-            # the runtime clamped map_label_size via satellite_layer_map_label_size
-            # but the GUI left the raw value, so the displayed size and the saved
-            # config diverged from what the run produced.
-            self.map_label_size_var.set(str(satellite_layer_map_label_size(self.map_label_size_var.get())))
-            self._append_log(f"Satellite layer set to {mode}; flat-map true-color defaults applied.")
         self._update_setup_status()
         self._write_current_settings()
 
@@ -10647,8 +13316,13 @@ class HimawariProcessorApp:
             "test_host_button": "Test Data Host: check whether the satellite data server is reachable (DNS and a quick HTTP request). Use this to tell a failed run apart from a network problem.",
             "true_color_set_button": "3 TC Styles: render the True Color Reproduction product three times in one go - native (round disk), standard flat map, and Zoom Earth-style flat map. Each image is saved with its style in the filename.",
             "area_preset_box": "Output Region: pick a region to frame the image. Regional presets and 'Full Disk (flat map)' switch to the flat map and fill the bounds; 'Full Disk (native)' uses the round-Earth view.",
-            "satellite_layer_box": "Satellite Layer: 'standard' is normal; 'live' grabs the latest scan; 'hd' applies stronger enhancement. live/hd also turn on flat-map true-color styling.",
+            "satellite_layer_box": "Satellite Layer: standard AHI processing pipeline.",
             "map_view_box": "Map View: 'native' is the round full-disk Earth; 'flat' is a rectangular Web Mercator map you can crop with the bounds.",
+            "compare_button": "Compare: interactive side-by-side split-slider viewer comparing two rendered outputs (auto-loads the last 2 outputs from 3 TC Styles or Batch).",
+            "batch_button": "Batch: queue multiple products and/or regional crops in one run while reusing the shared segment download cache.",
+            "watch_button": "Watch Live: poll NOAA AWS for each new 10-minute scan, optionally updating your desktop wallpaper or building a rolling timelapse.",
+            "center_typhoon_button": "Center on Active Storm: find the strongest active tropical cyclone near the selected scan time and auto-crop flat-map bounds around its eye.",
+            "clear_cache_button": "Clear Temp Cache: delete cached .DAT/.bz2 files from the temp download folder to reclaim disk space.",
         }
 
     def _install_tooltips(self) -> None:
@@ -10656,21 +13330,45 @@ class HimawariProcessorApp:
             self._add_tooltip(getattr(self, attr, None), text)
 
     def _open_help_window(self) -> None:
+        old = getattr(self, "_help_window", None)
+        if old is not None:
+            try:
+                if old.winfo_exists():
+                    old.lift()
+                    old.focus_force()
+                    return
+            except Exception:  # noqa: BLE001
+                pass
         window = tk.Toplevel(self.root)
-        window.title("Help — what each button does")
-        window.geometry("620x560")
+        self._help_window = window
+        window.title("Help — Button & Control Reference")
+        window.geometry("680x600")
         window.transient(self.root)
-        container = ttk.Frame(window, padding=12)
-        container.pack(fill="both", expand=True)
+        apply_window_background(window)
+        window.bind("<Escape>", lambda _e: window.destroy())
+
+        header = ttk.Frame(window, style="Header.TFrame", padding=(16, 10))
+        header.pack(fill="x")
         ttk.Label(
-            container,
-            text="Hover any button in the main window to see this same help as a tooltip.",
-            style="Status.TLabel",
-            wraplength=580,
-            justify="left",
-        ).pack(anchor="w", pady=(0, 8))
-        text_widget = tk.Text(container, wrap="word", height=24, borderwidth=1, relief="solid")
-        scroll = ttk.Scrollbar(container, orient="vertical", command=text_widget.yview)
+            header,
+            text="Button & Control Reference",
+            style="Header.TLabel",
+            font=(UI_FONT_FAMILY, 13, "bold"),
+        ).pack(anchor="w")
+        ttk.Label(
+            header,
+            text="Hover any button in the main window to see this same help as a tooltip. Press F1 anytime.",
+            style="HeaderSub.TLabel",
+        ).pack(anchor="w", pady=(1, 0))
+        ttk.Frame(window, style="HeaderAccent.TFrame", height=2).pack(fill="x")
+
+        container = ttk.Frame(window, padding=14)
+        container.pack(fill="both", expand=True)
+        text_frame = ttk.Frame(container)
+        text_frame.pack(fill="both", expand=True)
+        text_widget = tk.Text(text_frame, wrap="word", height=22)
+        style_text_widget(text_widget, "plain")
+        scroll = ttk.Scrollbar(text_frame, orient="vertical", command=text_widget.yview)
         text_widget.configure(yscrollcommand=scroll.set)
         text_widget.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
@@ -10680,7 +13378,7 @@ class HimawariProcessorApp:
             ("Clipboard", ["copy_paths_button", "copy_error_button", "copy_log_button", "copy_settings_button"]),
             ("Maintenance", ["update_app_button", "check_env_button", "quick_fix_button", "auto_fix_button", "help_button"]),
             ("Source", ["latest_url_button", "scan_browser_button", "local_files_button"]),
-            ("Choices", ["satellite_layer_box", "map_view_box", "area_preset_box"]),
+            ("Choices", ["map_view_box", "area_preset_box"]),
         ]
         helps = self._button_help_texts()
         for title, keys in sections:
@@ -10693,10 +13391,19 @@ class HimawariProcessorApp:
                     text_widget.insert("end", f"  • {name}: ", ("b",))
                     text_widget.insert("end", f"{desc}\n")
             text_widget.insert("end", "\n")
-        text_widget.tag_configure("h", font=("Segoe UI", 11, "bold"), spacing1=6, spacing3=2)
-        text_widget.tag_configure("b", font=("Segoe UI", 9, "bold"))
+        text_widget.tag_configure("h", font=(UI_FONT_FAMILY, 11, "bold"), foreground=UI_COLORS["accent"], spacing1=6, spacing3=2)
+        text_widget.tag_configure("b", font=(UI_FONT_FAMILY, 10, "bold"))
         text_widget.configure(state="disabled")
-        ttk.Button(window, text="Close", command=window.destroy).pack(pady=(0, 10))
+
+        footer = ttk.Frame(container)
+        footer.pack(fill="x", pady=(10, 0))
+        ttk.Button(footer, text="Close", style="Primary.TButton", command=window.destroy).pack(side="right")
+
+        def _cleanup_help(event: tk.Event) -> None:
+            if event.widget is window and getattr(self, "_help_window", None) is window:
+                self._help_window = None
+
+        window.bind("<Destroy>", _cleanup_help)
 
     def _copy_last_settings(self) -> None:
         """Copy the last run's settings (or current settings) as JSON for an AI agent."""
@@ -10758,16 +13465,17 @@ class HimawariProcessorApp:
         self.update_app_button.configure(state="disabled")
         self._append_log("Starting update from GitHub...")
 
-        def log_from_thread(text: str) -> None:
-            self.root.after(0, lambda: self._append_log(text))
-
         def worker() -> None:
+            # Progress lines already reach the log via LOG -> QueueLogHandler,
+            # so no extra log callback (that printed every line twice). The
+            # result goes through the message queue: calling root.after() from
+            # a worker thread is not thread-safe in Tkinter.
             try:
-                result = perform_self_update(PROJECT_DIR, log=log_from_thread)
-            except Exception as exc:
-                self.root.after(0, lambda: self._update_finished(False, str(exc)))
+                result = perform_self_update(PROJECT_DIR, log=None)
+            except Exception as exc:  # noqa: BLE001
+                self.messages.put(("update_done", (False, str(exc))))
             else:
-                self.root.after(0, lambda: self._update_finished(True, result))
+                self.messages.put(("update_done", (True, result)))
 
         threading.Thread(target=worker, name="himawari-self-update", daemon=True).start()
 
@@ -10810,26 +13518,34 @@ class HimawariProcessorApp:
             return "best_performance"
         return "balanced"
 
-    def _refresh_performance_tab(self) -> None:
-        """Detect Now: profile the system + the current config, build a context-
-        aware recommendation, and refresh the status label. Does NOT touch the
-        current settings — the user has to click 'Apply Preset' or
-        'Reset to Recommended' to accept the suggestion. This is the key
-        auto-detection improvement: the recommender now reads the product and
-        map view, so the same machine gets a smaller chunk for true color
-        native than for B13 native.
-        """
+    def _fallback_config_for_recommendation(self) -> ProcessorConfig:
         try:
-            config = self._read_config()
+            return self._read_config()
+        except Exception:  # noqa: BLE001 - mid-edit field or bare test instance
+            base = default_config()
+            comp_var = getattr(self, "composite_var", None)
+            view_var = getattr(self, "map_view_var", None)
+            composite = comp_var.get() if comp_var is not None and comp_var.get() in COMPOSITE_BANDS else base.composite_choice
+            map_view = view_var.get() if view_var is not None and view_var.get() else base.map_view
+            return replace(base, composite_choice=composite, map_view=map_view)
+
+    def _refresh_performance_tab(self, log_event: bool = True) -> None:
+        """Detect Now: profile the system + the current config, build a context-
+        aware recommendation, and refresh the status label.
+        """
+        status_var = getattr(self, "performance_status_var", None)
+        try:
+            current = self._fallback_config_for_recommendation()
             profile = system_performance_profile()
-            recommendation = recommend_performance_settings_for_config(config, profile)
+            recommendation = recommend_performance_settings_for_config(current, profile)
         except Exception as exc:
-            self.performance_status_var.set(f"Could not analyze this machine: {exc}")
+            if status_var is not None:
+                status_var.set(f"Could not analyze this machine: {exc}")
             return
 
-        chosen = self.performance_preset_var.get()
+        preset_var = getattr(self, "performance_preset_var", None)
+        chosen = preset_var.get() if preset_var is not None else PERFORMANCE_PRESETS[1]
         try:
-            current = self._read_config()
             differs = current_settings_differ_from_recommendation(current, recommendation)
         except Exception:
             differs = True
@@ -10845,18 +13561,20 @@ class HimawariProcessorApp:
         )
         if differs:
             status += "\nYour current settings differ from the recommendation. Click 'Apply Preset' to update, or 'Reset to Recommended' to discard hand-tweaks."
-        self.performance_status_var.set(status)
-        self._append_log(
-            f"Performance auto-detect ({chosen}): "
-            f"download workers={recommendation.download_workers}, "
-            f"Dask workers={recommendation.dask_num_workers}, "
-            f"chunk={recommendation.dask_chunk_size}, "
-            f"RAM limit={recommendation.ram_limit_gb:g} GiB"
-        )
+        if status_var is not None:
+            status_var.set(status)
+        if log_event:
+            self._append_log(
+                f"Performance auto-detect ({chosen}): "
+                f"download workers={recommendation.download_workers}, "
+                f"Dask workers={recommendation.dask_num_workers}, "
+                f"chunk={recommendation.dask_chunk_size}, "
+                f"RAM limit={recommendation.ram_limit_gb:g} GiB"
+            )
 
     def _apply_performance_recommendation(self, mode: str) -> None:
         try:
-            config = self._read_config()
+            config = self._fallback_config_for_recommendation()
             profile = system_performance_profile()
             recommendation = recommend_performance_settings(
                 profile,
@@ -10871,12 +13589,12 @@ class HimawariProcessorApp:
         self.dask_workers_var.set(str(recommendation.dask_num_workers))
         self.chunk_var.set(recommendation.dask_chunk_size)
         self.ram_limit_var.set(str(recommendation.ram_limit_gb))
-        # Sync the chooser to the preset we just applied so the status label
-        # doesn't claim the recommendation matches a different preset.
-        for name in PERFORMANCE_PRESETS:
-            if self._preset_key(name) == mode:
-                self.performance_preset_var.set(name)
-                break
+        preset_var = getattr(self, "performance_preset_var", None)
+        if preset_var is not None:
+            for name in PERFORMANCE_PRESETS:
+                if self._preset_key(name) == mode:
+                    preset_var.set(name)
+                    break
         self._update_setup_status()
         self._write_current_settings()
         self._append_log(
@@ -10886,9 +13604,8 @@ class HimawariProcessorApp:
             f"chunk={recommendation.dask_chunk_size}, "
             f"RAM limit={recommendation.ram_limit_gb:g} GiB"
         )
-        # Refresh the status label so the "differs from recommendation" line
-        # disappears after a successful Apply / Reset.
-        self._refresh_performance_tab()
+        if hasattr(self, "performance_status_var"):
+            self._refresh_performance_tab(log_event=False)
 
     def _toggle_gpu_acceleration(self) -> None:
         if self.gpu_acceleration_var.get():
@@ -10912,10 +13629,41 @@ class HimawariProcessorApp:
         self._write_current_settings()
 
     def _refresh_mode_state(self) -> None:
+        running = bool(getattr(self, "is_running", False))
         is_timelapse = self.mode_var.get() == "Timelapse"
-        state = "normal" if is_timelapse and not self.is_running else "disabled"
-        for widget in (self.hours_spin, self.interval_spin, self.fps_spin):
-            widget.configure(state=state)
+        spin_state = "normal" if is_timelapse and not running else "disabled"
+        for attr in ("hours_spin", "interval_spin", "fps_spin"):
+            widget = getattr(self, attr, None)
+            if widget is not None:
+                widget.configure(state=spin_state)
+        tl_combo = getattr(self, "timelapse_format_box", None)
+        if tl_combo is not None:
+            tl_combo.configure(state="readonly" if is_timelapse and not running else "disabled")
+        tl_del = getattr(self, "delete_frames_check", None)
+        if tl_del is not None:
+            tl_del.configure(state=spin_state)
+
+        # Dim child overlay controls when their parent toggle is unchecked.
+        def _set_group(enabled_var_name: str, entries: tuple[str, ...], combos: tuple[str, ...] = ()) -> None:
+            var = getattr(self, enabled_var_name, None)
+            active = bool(var.get()) and not running if var is not None else not running
+            for attr in entries:
+                w = getattr(self, attr, None)
+                if w is not None:
+                    w.configure(state="normal" if active else "disabled")
+            for attr in combos:
+                w = getattr(self, attr, None)
+                if w is not None:
+                    w.configure(state="readonly" if active else "disabled")
+
+        _set_group("night_fallback_var", (), ("night_fallback_mode_box",))
+        _set_group("border_lines_var", ("border_width_spin", "_border_color_entry", "_border_color_btn"))
+        _set_group("map_labels_var", ("map_label_size_spin", "_label_color_entry", "_label_color_btn"))
+        _set_group("night_boundary_var", ("_night_color_entry", "_night_color_btn"))
+        _set_group("crosshair_var", ("_cross_color_entry", "_cross_color_btn"), ("crosshair_type_box",))
+        _set_group("typhoon_tracks_var", ("typhoon_source_entry", "_typhoon_color_entry", "_typhoon_color_btn"))
+        _set_group("timestamp_hud_var", ("hud_tz_spin",), ("hud_position_box",))
+        _set_group("follow_typhoon_var", ("follow_typhoon_span_spin",))
 
     def _set_running(self, running: bool) -> None:
         self.is_running = running
@@ -10935,6 +13683,8 @@ class HimawariProcessorApp:
             getattr(self, "satellite_layer_box", None),
             getattr(self, "safe_perf_button", None),
             getattr(self, "best_perf_button", None),
+            getattr(self, "performance_reset_button", None),
+            getattr(self, "update_app_button", None),
             getattr(self, "gpu_check", None),
             getattr(self, "gpu_fix_button", None),
             getattr(self, "overlay_check_button", None),
@@ -10946,10 +13696,16 @@ class HimawariProcessorApp:
             getattr(self, "pick_region_button", None),
             getattr(self, "test_host_button", None),
             getattr(self, "true_color_set_button", None),
+            getattr(self, "compare_button", None),
+            getattr(self, "batch_button", None),
+            getattr(self, "watch_button", None),
+            getattr(self, "center_typhoon_button", None),
+            getattr(self, "clear_cache_button", None),
         ):
             if widget is not None:
                 widget.configure(state=mutable_state)
         self._refresh_mode_state()
+        self._refresh_readiness_pill()
 
     def _choose_output_dir(self) -> None:
         global OUTPUT_DIR
@@ -11111,18 +13867,17 @@ class HimawariProcessorApp:
     def _open_environment_fix(self) -> None:
         """Quick Fix: refresh the program from the main branch, then repair the
         environment.
-
-        Previously this only launched ``check_environment.py --fix``. Now it
-        first pulls the newest code from the project's main branch (so a user on
-        a broken build gets the actual code fix), then runs the environment fix.
-        The environment fix uses the freshly downloaded ``check_environment.py``
-        because it runs as a separate process that reads the file from disk.
         """
-        if self.is_running:
+        if getattr(self, "is_running", False):
             messagebox.showinfo(
                 "Quick Fix",
                 "Please wait until the current run finishes before running Quick Fix.",
             )
+            return
+        # Bare object.__new__ unit tests have no Tk root; launch the repair
+        # subprocess directly instead of blocking on a modal dialog.
+        if not hasattr(self, "root") or not hasattr(self, "messages"):
+            self._open_environment_command(["--fix"], "Environment quick fix")
             return
         message = (
             "Quick Fix will:\n\n"
@@ -11142,19 +13897,17 @@ class HimawariProcessorApp:
             f"Quick Fix: updating from the '{GITHUB_QUICK_FIX_BRANCH}' branch, then repairing the environment..."
         )
 
-        def log_from_thread(text: str) -> None:
-            self.root.after(0, lambda: self._append_log(text))
-
         def worker() -> None:
+            # Report back through the message queue (Tkinter is not thread-safe).
             update_error: str | None = None
             update_summary: object = None
             try:
                 update_summary = perform_self_update(
-                    PROJECT_DIR, log=log_from_thread, branch=GITHUB_QUICK_FIX_BRANCH
+                    PROJECT_DIR, log=None, branch=GITHUB_QUICK_FIX_BRANCH
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 update_error = str(exc)
-            self.root.after(0, lambda: self._quick_fix_update_finished(update_summary, update_error))
+            self.messages.put(("quick_fix_done", (update_summary, update_error)))
 
         threading.Thread(target=worker, name="himawari-quick-fix-update", daemon=True).start()
 
@@ -11244,7 +13997,15 @@ class HimawariProcessorApp:
             "Quick Look: rendering a coarse flat-map preview "
             f"(~{preview_config.flat_resolution_deg:g} deg/pixel). This does not affect a full run."
         )
-        self.preview_button.configure(state="disabled")
+        # Treat Quick Look like a run: Stop works, and Start / 3 TC Styles /
+        # Update can't launch a second concurrent run() that would fight over
+        # the shared temp files and Dask config. Also clear any earlier Stop,
+        # otherwise every Quick Look after one Stop was canceled immediately.
+        self.cancel_event.clear()
+        self.progress_var.set(0)
+        self.progress_eta_estimator.reset()
+        self._preview_running = True
+        self._set_running(True)
         preview_started_utc = utc_timestamp()
 
         def progress(message: str, current: int | None, total: int | None) -> None:
@@ -11265,43 +14026,336 @@ class HimawariProcessorApp:
                 LOG.exception("Quick Look preview failed")
                 self.messages.put(("preview_error", str(exc)))
 
-        threading.Thread(target=worker, daemon=True).start()
+        self.worker = threading.Thread(target=worker, name="himawari-quicklook", daemon=True)
+        self.worker.start()
+
+    def _finish_preview_run(self) -> None:
+        if getattr(self, "_preview_running", False):
+            self._preview_running = False
+            self._set_running(False)
+        elif not self.is_running:
+            self.preview_button.configure(state="normal")
+        self.progress_eta_estimator.reset()
 
     def _show_preview_window(self, image_path: Path) -> None:
+        # Reuse a single Quick Look window instead of stacking a new Toplevel
+        # (and a new full-size PhotoImage) on every click.
+        old_window = getattr(self, "_quicklook_window", None)
+        if old_window is not None:
+            try:
+                old_window.destroy()
+            except Exception:  # noqa: BLE001
+                pass
         try:
-            from PIL import Image, ImageTk
+            viewer_inst = himawari_viewer.InteractiveImageViewer(
+                self.root,
+                image_path,
+                UI_COLORS,
+                UI_FONT_FAMILY,
+                apply_window_background,
+                open_file_cb=lambda p: self._open_existing_path(p, "Quick Look preview"),
+                on_destroy_cb=lambda: setattr(self, "_quicklook_window", None),
+            )
+            self._quicklook_window = viewer_inst.window
+            self._quicklook_viewer = viewer_inst
         except Exception as exc:
             messagebox.showinfo("Quick Look", f"Preview image saved to:\n{image_path}\n\n(Could not display inline: {exc})")
+
+    # ------------------------------------------------------------------
+    # Temp cache, storm centering, side-by-side compare, batch & live watch
+    # ------------------------------------------------------------------
+    def _refresh_temp_cache_summary(self) -> None:
+        if not hasattr(self, "temp_cache_summary_var"):
             return
         try:
-            with Image.open(image_path) as opened:
-                preview = opened.convert("RGBA")
-                width, height = preview.size
-                scale = min(1.0, PREVIEW_MAX_DIMENSION_PX / float(max(width, height)))
-                if scale < 1.0:
-                    preview = preview.resize(
-                        (max(1, int(width * scale)), max(1, int(height * scale))),
-                        Image.LANCZOS,
-                    )
-                photo = ImageTk.PhotoImage(preview)
+            stats = inspect_temp_cache(TEMP_DIR)
+            self.temp_cache_summary_var.set(f"Cache usage: {stats.format_summary()}")
+        except Exception as exc:  # noqa: BLE001
+            self.temp_cache_summary_var.set(f"Cache usage unavailable: {exc}")
+
+    def _clear_temp_cache_action(self) -> None:
+        if self.is_running:
+            messagebox.showwarning("Busy", "Stop the active run before clearing the temp cache.")
+            return
+        stats = inspect_temp_cache(TEMP_DIR)
+        if stats.file_count == 0:
+            self._refresh_temp_cache_summary()
+            messagebox.showinfo("Temp Cache", "The temp download cache is already empty.")
+            return
+        if not messagebox.askyesno(
+            "Clear Temp Cache",
+            f"Delete {stats.file_count:,} cached file(s) ({stats.format_summary()})?\n\n"
+            "Finished outputs in your Output folder are NOT touched.",
+        ):
+            return
+        removed, freed = clear_temp_cache(TEMP_DIR)
+        self._refresh_temp_cache_summary()
+        self._append_log(f"Cleared temp cache: {removed:,} file(s) removed ({freed / (1024**2):.1f} MiB freed).")
+        messagebox.showinfo("Temp Cache Cleared", f"Removed {removed:,} file(s) ({freed / (1024**2):.1f} MiB freed).")
+
+    def _center_on_active_typhoon(self) -> None:
+        if self.is_running:
+            return
+        try:
+            cfg = self._read_config()
         except Exception as exc:
-            messagebox.showinfo("Quick Look", f"Preview image saved to:\n{image_path}\n\n(Could not open image: {exc})")
+            messagebox.showerror("Invalid settings", str(exc))
+            return
+        btn = getattr(self, "center_typhoon_button", None)
+        if btn is not None:
+            btn.configure(state="disabled")
+        self.status_var.set("Finding active typhoon...")
+
+        def worker() -> None:
+            try:
+                updated, summary = center_config_on_active_typhoon(cfg)
+                self.messages.put(("storm_center", (updated, summary)))
+            except Exception as exc:  # noqa: BLE001
+                self.messages.put(("storm_center_error", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _open_style_compare(self) -> None:
+        image_exts = {".png", ".jpg", ".jpeg", ".webp"}
+        candidates = [Path(p) for p in self.last_outputs if Path(p).is_file() and Path(p).suffix.lower() in image_exts]
+        if len(candidates) >= 2:
+            left_path, right_path = candidates[-2], candidates[-1]
+        else:
+            picked = filedialog.askopenfilenames(
+                title="Select 2 Images to Compare Side-by-Side",
+                initialdir=str(OUTPUT_DIR if OUTPUT_DIR.is_dir() else PROJECT_DIR),
+                filetypes=[("Image files", "*.png *.jpg *.jpeg *.webp"), ("All files", "*.*")],
+            )
+            if not picked or len(picked) < 2:
+                if picked:
+                    messagebox.showinfo("Compare", "Select two image files to compare side by side.")
+                return
+            left_path, right_path = Path(picked[0]), Path(picked[1])
+
+        old_cmp = getattr(self, "_compare_window", None)
+        if old_cmp is not None:
+            try:
+                old_cmp.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            dlg = himawari_viewer.StyleCompareDialog(
+                self.root,
+                left_path,
+                right_path,
+                UI_COLORS,
+                UI_FONT_FAMILY,
+                apply_window_background,
+            )
+            self._compare_window = dlg.window
+            self._compare_dialog = dlg
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Compare Failed", f"Could not open image comparator:\n{exc}")
+
+    def _open_batch_queue_dialog(self) -> None:
+        if self.is_running:
+            return
+        try:
+            base_cfg = self._read_config()
+            validate_configuration(base_cfg)
+        except Exception as exc:
+            messagebox.showerror("Invalid settings", f"Fix your current settings first:\n{exc}")
             return
 
-        window = tk.Toplevel(self.root)
-        window.title("Quick Look preview")
-        window.transient(self.root)
-        # Keep a reference so the image is not garbage-collected.
-        self.preview_image = photo
-        ttk.Label(window, text=f"{image_path.name}  ({width} x {height} px source)").pack(padx=10, pady=(10, 4))
-        ttk.Label(window, image=photo).pack(padx=10, pady=(0, 6))
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Multi-Product / Multi-Region Batch Queue")
+        dlg.geometry("680x560")
+        dlg.transient(self.root)
+        apply_window_background(dlg)
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+
+        header = ttk.Frame(dlg, style="Header.TFrame", padding=(16, 10))
+        header.pack(fill="x")
+        ttk.Label(header, text="Batch Render Queue", style="Header.TLabel", font=(UI_FONT_FAMILY, 12, "bold")).pack(anchor="w")
         ttk.Label(
-            window,
-            text="This is a coarse preview for framing and colour. The full run uses your real settings.",
-            wraplength=max(360, photo.width()),
-            style="Status.TLabel",
-        ).pack(padx=10, pady=(0, 8))
-        ttk.Button(window, text="Close", command=window.destroy).pack(pady=(0, 10))
+            header,
+            text="Queue multiple products and/or regions in one pass — segments stay cached in Temp.",
+            style="HeaderSub.TLabel",
+        ).pack(anchor="w", pady=(1, 0))
+        ttk.Frame(dlg, style="HeaderAccent.TFrame", height=2).pack(fill="x")
+
+        body = ttk.Frame(dlg, padding=14)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(0, weight=1)
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(1, weight=1)
+
+        ttk.Label(body, text="Select Products", style="Field.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 4))
+        ttk.Label(body, text="Select Regions (optional)", style="Field.TLabel").grid(row=0, column=1, sticky="w", padx=(10, 0), pady=(0, 4))
+
+        prod_list = tk.Listbox(body, selectmode="extended", exportselection=False)
+        style_listbox(prod_list)
+        prod_names = sorted(COMPOSITE_BANDS)
+        for name in prod_names:
+            prod_list.insert("end", name)
+            if name == base_cfg.composite_choice:
+                prod_list.selection_set("end")
+        prod_list.grid(row=1, column=0, sticky="nsew")
+
+        reg_list = tk.Listbox(body, selectmode="extended", exportselection=False)
+        style_listbox(reg_list)
+        region_names = list(AREA_PRESETS.keys())
+        for rname in region_names:
+            reg_list.insert("end", rname)
+        reg_list.grid(row=1, column=1, sticky="nsew", padx=(10, 0))
+
+        ttk.Label(
+            body,
+            text="Tip: Ctrl+Click to pick multiple items. Leave Regions unselected to use your current bounds.",
+            style="Muted.TLabel",
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 8))
+
+        def start_batch() -> None:
+            selected_products = [prod_names[i] for i in prod_list.curselection()]
+            if not selected_products:
+                messagebox.showwarning("Batch Queue", "Select at least one product.", parent=dlg)
+                return
+            selected_regions = [region_names[i] for i in reg_list.curselection()]
+            jobs = himawari_batch.build_product_batch_jobs(
+                selected_products,
+                regions=selected_regions or None,
+                area_presets=AREA_PRESETS,
+            )
+            dlg.destroy()
+            self._launch_batch_jobs(base_cfg, jobs)
+
+        footer = ttk.Frame(body)
+        footer.grid(row=3, column=0, columnspan=2, sticky="ew")
+        ttk.Button(footer, text="Cancel", command=dlg.destroy).pack(side="right")
+        ttk.Button(footer, text="Start Batch", style="Primary.TButton", command=start_batch).pack(side="right", padx=(0, 8))
+
+    def _launch_batch_jobs(self, base_cfg: ProcessorConfig, jobs: list[himawari_batch.BatchJob]) -> None:
+        self.progress_var.set(0)
+        self.status_var.set(f"Starting batch ({len(jobs)} jobs)")
+        self.phase_var.set("Batch")
+        self.progress_eta_estimator.reset()
+        self.cancel_event.clear()
+        self._set_running(True)
+        self.last_config = base_cfg
+        self.run_started_at_utc = utc_timestamp()
+        self._append_log(f"Starting batch render of {len(jobs)} job(s): " + ", ".join(j.label for j in jobs))
+
+        def worker() -> None:
+            def progress(msg: str, cur: int | None, tot: int | None) -> None:
+                self.messages.put(("progress", (msg, cur, tot)))
+
+            try:
+                res = run_batch_render(base_cfg, jobs, progress=progress, cancel_event=self.cancel_event)
+                if res.errors:
+                    self.messages.put(("log", "Batch job error(s): " + "; ".join(f"{lbl}: {err}" for lbl, err in res.errors)))
+                self.messages.put(("done", res.outputs))
+            except ProcessingCancelled:
+                self.messages.put(("canceled", "Batch canceled by user."))
+            except Exception as exc:  # noqa: BLE001
+                self.messages.put(("error", str(exc)))
+
+        self.worker = threading.Thread(target=worker, daemon=True)
+        self.worker.start()
+
+    def _open_watch_dialog(self) -> None:
+        if self.is_running:
+            return
+        try:
+            base_cfg = self._read_config()
+            validate_configuration(base_cfg)
+        except Exception as exc:
+            messagebox.showerror("Invalid settings", f"Fix your current settings first:\n{exc}")
+            return
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Live Auto-Poll (Watch Latest)")
+        dlg.geometry("480x310")
+        dlg.transient(self.root)
+        apply_window_background(dlg)
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+
+        header = ttk.Frame(dlg, style="Header.TFrame", padding=(16, 10))
+        header.pack(fill="x")
+        ttk.Label(header, text="Live Auto-Poll (Watch Latest)", style="Header.TLabel", font=(UI_FONT_FAMILY, 12, "bold")).pack(anchor="w")
+        ttk.Label(
+            header,
+            text="Continuously watches NOAA AWS for new 10-minute scans. Click Stop to end.",
+            style="HeaderSub.TLabel",
+        ).pack(anchor="w", pady=(1, 0))
+        ttk.Frame(dlg, style="HeaderAccent.TFrame", height=2).pack(fill="x")
+
+        body = ttk.Frame(dlg, padding=16)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(1, weight=1)
+
+        interval_min_var = tk.StringVar(value="10")
+        wallpaper_var = tk.BooleanVar(value=False)
+        rolling_var = tk.BooleanVar(value=False)
+        rolling_frames_var = tk.StringVar(value="18")
+
+        ttk.Label(body, text="Poll interval (minutes):", style="Field.TLabel").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Spinbox(body, from_=1, to=120, textvariable=interval_min_var, width=8).grid(row=0, column=1, sticky="w", padx=(8, 0), pady=4)
+
+        ttk.Checkbutton(body, text="Auto-update desktop wallpaper on each new scan", variable=wallpaper_var).grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=6
+        )
+        ttk.Checkbutton(body, text="Build rolling timelapse from recent live frames", variable=rolling_var).grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=4
+        )
+        ttk.Label(body, text="Rolling frames to keep:", style="Muted.TLabel").grid(row=3, column=0, sticky="w", pady=4)
+        ttk.Spinbox(body, from_=2, to=120, textvariable=rolling_frames_var, width=8).grid(row=3, column=1, sticky="w", padx=(8, 0), pady=4)
+
+        def start_watch() -> None:
+            try:
+                poll_s = max(60, int(float(interval_min_var.get()) * 60))
+                r_frames = max(2, int(rolling_frames_var.get()))
+            except ValueError:
+                messagebox.showerror("Watch Live", "Enter valid positive numbers.", parent=dlg)
+                return
+            opts = himawari_watch.WatchOptions(
+                poll_interval_seconds=poll_s,
+                max_iterations=0,
+                set_wallpaper=bool(wallpaper_var.get()),
+                rolling_timelapse=bool(rolling_var.get()),
+                rolling_frames=r_frames,
+                sat_id=sat_id_from_himawari_source(base_cfg.user_url),
+            )
+            dlg.destroy()
+            self._launch_watch_mode(base_cfg, opts)
+
+        footer = ttk.Frame(body)
+        footer.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(14, 0))
+        ttk.Button(footer, text="Cancel", command=dlg.destroy).pack(side="right")
+        ttk.Button(footer, text="Start Watching", style="Primary.TButton", command=start_watch).pack(side="right", padx=(0, 8))
+
+    def _launch_watch_mode(self, base_cfg: ProcessorConfig, opts: himawari_watch.WatchOptions) -> None:
+        self.progress_var.set(0)
+        self.status_var.set("Watching NOAA AWS...")
+        self.phase_var.set("Live Watch")
+        self.progress_eta_estimator.reset()
+        self.cancel_event.clear()
+        self._set_running(True)
+        self.last_config = base_cfg
+        self.run_started_at_utc = utc_timestamp()
+        self._append_log(
+            f"Live Watch started (poll every {opts.poll_interval_seconds // 60} min, "
+            f"wallpaper={'on' if opts.set_wallpaper else 'off'}, rolling={'on' if opts.rolling_timelapse else 'off'})."
+        )
+
+        def worker() -> None:
+            def progress(msg: str, cur: int | None, tot: int | None) -> None:
+                self.messages.put(("progress", (msg, cur, tot)))
+
+            try:
+                outputs = run_watch_mode(base_cfg, options=opts, progress=progress, cancel_event=self.cancel_event)
+                self.messages.put(("done", outputs))
+            except ProcessingCancelled:
+                self.messages.put(("canceled", "Live Watch stopped by user."))
+            except Exception as exc:  # noqa: BLE001
+                self.messages.put(("error", str(exc)))
+
+        self.worker = threading.Thread(target=worker, daemon=True)
+        self.worker.start()
 
     # ------------------------------------------------------------------
     # Visual region picker (Pick Region)
@@ -11347,20 +14401,57 @@ class HimawariProcessorApp:
     def _read_float_var(self, variable: tk.StringVar, label: str) -> float:
         return finite_float(variable.get(), label)
 
+    @staticmethod
+    def _read_int_var(variable: tk.StringVar, label: str) -> int:
+        raw = str(variable.get()).strip()
+        try:
+            return int(raw)
+        except ValueError as exc:
+            raise ValueError(f"{label} must be a whole number (got {raw!r}).") from exc
+
     def _read_config(self) -> ProcessorConfig:
+        flat_min_lat = self._read_float_var(self.flat_min_lat_var, "Flat map min latitude")
+        flat_max_lat = self._read_float_var(self.flat_max_lat_var, "Flat map max latitude")
+        flat_min_lon = self._read_float_var(self.flat_min_lon_var, "Flat map min longitude")
+        flat_max_lon = self._read_float_var(self.flat_max_lon_var, "Flat map max longitude")
+        flat_res_deg = self._read_float_var(self.flat_resolution_var, "Flat map resolution")
+        quality_var = getattr(self, "output_quality_var", None)
+        interp_var = getattr(self, "flat_interpolation_var", None)
+        max_flat_var = getattr(self, "max_flat_pixels_var", None)
+        hud_var = getattr(self, "timestamp_hud_var", None)
+        hud_tz_var = getattr(self, "hud_tz_offset_var", None)
+        hud_pos_var = getattr(self, "hud_position_var", None)
+        ir_cmap_var = getattr(self, "ir_colormap_var", None)
+        ir_cbar_var = getattr(self, "ir_colorbar_var", None)
+        img_q_var = getattr(self, "image_quality_var", None)
+        aspect_var = getattr(self, "export_aspect_var", None)
+        follow_var = getattr(self, "follow_typhoon_var", None)
+        follow_span_var = getattr(self, "follow_typhoon_span_var", None)
+        max_cache_var = getattr(self, "max_temp_cache_gb_var", None)
+        output_quality = (
+            quality_var.get()
+            if quality_var is not None and quality_var.get()
+            else output_quality_for_resolution(flat_res_deg)
+        )
+        flat_interp = interp_var.get() if interp_var is not None and interp_var.get() else FLAT_MAP_INTERPOLATION
+        max_flat_px = self._read_int_var(max_flat_var, "Max flat-map pixels") if max_flat_var is not None else 0
+        hud_tz = self._read_float_var(hud_tz_var, "HUD timezone offset") if hud_tz_var is not None else HUD_TZ_OFFSET_HOURS
+        img_quality = self._read_int_var(img_q_var, "Image quality") if img_q_var is not None else IMAGE_QUALITY
+        follow_span = self._read_float_var(follow_span_var, "Storm follow span") if follow_span_var is not None else FOLLOW_TYPHOON_SPAN_DEG
+        max_cache_gb = self._read_float_var(max_cache_var, "Max temp cache size") if max_cache_var is not None else MAX_TEMP_CACHE_GB
         return ProcessorConfig(
             user_url=self.url_var.get().strip(),
             mode=self.mode_var.get(),
             composite_choice=self.composite_var.get(),
             satellite_layer_mode=self.satellite_layer_var.get(),
-            hours_back=int(self.hours_var.get()),
-            interval_minutes=int(self.interval_var.get()),
-            fps=int(self.fps_var.get()),
+            hours_back=self._read_int_var(self.hours_var, "Hours back"),
+            interval_minutes=self._read_int_var(self.interval_var, "Interval minutes"),
+            fps=self._read_int_var(self.fps_var, "FPS"),
             auto_download=self.auto_download_var.get(),
             gpu_acceleration=self.gpu_acceleration_var.get(),
             use_night_fallback=self.night_fallback_var.get(),
             night_fallback_mode=self.night_fallback_mode_var.get(),
-            download_workers=int(self.download_workers_var.get()),
+            download_workers=self._read_int_var(self.download_workers_var, "Download workers"),
             timelapse_format=self.timelapse_format_var.get(),
             delete_timelapse_frames=self.delete_frames_var.get(),
             image_format=self.image_format_var.get(),
@@ -11371,27 +14462,43 @@ class HimawariProcessorApp:
             border_line_color=self.border_color_var.get(),
             border_line_width=self._read_float_var(self.border_width_var, "Border line width"),
             add_map_labels=self.map_labels_var.get(),
-            map_label_size=int(self.map_label_size_var.get()),
+            map_label_size=self._read_int_var(self.map_label_size_var, "Map label size"),
             add_night_boundary=self.night_boundary_var.get(),
             add_crosshair=self.crosshair_var.get(),
             crosshair_type=self.crosshair_type_var.get(),
             crosshair_color=self.crosshair_color_var.get(),
             zoom_earth_style=self.zoom_earth_style_var.get(),
             map_view=self.map_view_var.get(),
-            flat_min_lat=self._read_float_var(self.flat_min_lat_var, "Flat map min latitude"),
-            flat_max_lat=self._read_float_var(self.flat_max_lat_var, "Flat map max latitude"),
-            flat_min_lon=self._read_float_var(self.flat_min_lon_var, "Flat map min longitude"),
-            flat_max_lon=self._read_float_var(self.flat_max_lon_var, "Flat map max longitude"),
-            flat_resolution_deg=self._read_float_var(self.flat_resolution_var, "Flat map resolution"),
+            flat_min_lat=flat_min_lat,
+            flat_max_lat=flat_max_lat,
+            flat_min_lon=flat_min_lon,
+            flat_max_lon=flat_max_lon,
+            flat_resolution_deg=flat_res_deg,
+            output_quality=output_quality,
+            max_flat_map_pixels=max_flat_px,
+            flat_map_interpolation=flat_interp,
             ram_limit_gb=self._read_float_var(self.ram_limit_var, "RAM limit"),
             dask_chunk_size=self.chunk_var.get(),
-            dask_num_workers=int(self.dask_workers_var.get()),
-            max_safe_png_pixels=int(self.max_safe_png_pixels_var.get()),
+            dask_num_workers=self._read_int_var(self.dask_workers_var, "Dask workers"),
+            max_safe_png_pixels=self._read_int_var(self.max_safe_png_pixels_var, "Max safe PNG pixels"),
             segment_aware_downloads=self.segment_aware_var.get(),
             write_metadata_sidecar=self.write_sidecar_var.get(),
             overlay_theme=self.overlay_theme_var.get(),
             map_label_color=self.map_label_color_var.get(),
             night_boundary_color=self.night_boundary_color_var.get(),
+            add_typhoon_tracks=self.typhoon_tracks_var.get(),
+            typhoon_track_color=self.typhoon_color_var.get(),
+            typhoon_data_source=self.typhoon_source_var.get().strip() or TYPHOON_DATA_SOURCE,
+            add_timestamp_hud=bool(hud_var.get()) if hud_var is not None else ADD_TIMESTAMP_HUD,
+            hud_tz_offset_hours=hud_tz,
+            hud_position=hud_pos_var.get() if hud_pos_var is not None and hud_pos_var.get() else HUD_POSITION,
+            ir_colormap=ir_cmap_var.get() if ir_cmap_var is not None and ir_cmap_var.get() else IR_COLORMAP,
+            add_ir_colorbar=bool(ir_cbar_var.get()) if ir_cbar_var is not None else ADD_IR_COLORBAR,
+            image_quality=img_quality,
+            export_aspect_preset=aspect_var.get() if aspect_var is not None and aspect_var.get() else EXPORT_ASPECT_PRESET,
+            follow_typhoon=bool(follow_var.get()) if follow_var is not None else FOLLOW_TYPHOON,
+            follow_typhoon_span_deg=follow_span,
+            max_temp_cache_gb=max_cache_gb,
         )
 
     def _start(self) -> None:
@@ -11440,18 +14547,80 @@ class HimawariProcessorApp:
         self._append_log("Stop requested; canceling active downloads and pending processing.")
 
     def _terminate_app(self) -> None:
-        self.cancel_event.set()
-        self._append_log("Terminate requested.")
-        self.root.after(100, self.root.destroy)
+        # The Close button and the window "X" share one path so settings are
+        # always saved and resources always released.
+        self._on_close_window()
 
     def _on_close_window(self) -> None:
+        if getattr(self, "_closing", False):
+            return
+        busy = bool(getattr(self, "is_running", False)) or bool(getattr(self, "_preview_running", False))
+        if busy:
+            try:
+                if not messagebox.askyesno(
+                    "Quit while processing?",
+                    "A run is still in progress. Stop it and close the window?",
+                    parent=self.root,
+                ):
+                    return
+            except Exception:  # noqa: BLE001 - headless / test
+                pass
         # Persist the current settings before the window is destroyed. Without
         # this, any typed Entry value or picked color that hasn't been saved by
-        # another action is lost on close (the per-var trace only refreshes the
-        # setup status, it does not write settings).
-        self._write_current_settings()
+        # another action is lost on close.
+        try:
+            self._write_current_settings()
+        except Exception as exc:  # noqa: BLE001 - never block closing
+            LOG.warning("Could not save settings on close: %s", exc)
         self.cancel_event.set()
-        self.root.destroy()
+        self._release_resources()
+        try:
+            self.root.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _release_resources(self) -> None:
+        """Stop timers, detach the log handler and drop image references."""
+        self._closing = True
+        after_id = getattr(self, "_poll_after_id", None)
+        if after_id:
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:  # noqa: BLE001
+                pass
+        self._poll_after_id = None
+        setup_after = getattr(self, "_setup_status_after_id", None)
+        if setup_after:
+            try:
+                self.root.after_cancel(setup_after)
+            except Exception:  # noqa: BLE001
+                pass
+        self._setup_status_after_id = None
+        sash_after = getattr(self, "_sash_after_id", None)
+        if sash_after:
+            try:
+                self.root.after_cancel(sash_after)
+            except Exception:  # noqa: BLE001
+                pass
+        self._sash_after_id = None
+        handler = getattr(self, "_log_handler", None)
+        if handler is not None:
+            LOG.removeHandler(handler)
+            try:
+                handler.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._log_handler = None
+        self.preview_image = None
+        self.quicklook_image = None
+        # Drain the queue so queued payloads (outputs lists, results) are freed.
+        messages = getattr(self, "messages", None)
+        if messages is not None:
+            try:
+                while True:
+                    messages.get_nowait()
+            except queue.Empty:
+                pass
 
     def _run_worker(self, config: ProcessorConfig) -> None:
         def progress(message: str, current: int | None, total: int | None) -> None:
@@ -11488,6 +14657,9 @@ class HimawariProcessorApp:
             setup_status = self._update_setup_status()
             if not setup_status.ok:
                 raise ValueError("\n".join(setup_status.errors))
+            preflight = preflight_run(base, OUTPUT_DIR, TEMP_DIR)
+            if not preflight.ok:
+                raise ValueError("\n".join(preflight.errors))
         except Exception as exc:
             self._append_log(f"Cannot start 3 True Color styles: {exc}")
             messagebox.showerror("3 True Color styles", str(exc))
@@ -11511,6 +14683,7 @@ class HimawariProcessorApp:
         self.cancel_event.clear()
         self._set_running(True)
         self.last_config = base
+        self.last_log_path = None
         self.last_error_report = ""
         self.run_started_at_utc = utc_timestamp()
         self._write_current_settings()
@@ -11540,27 +14713,51 @@ class HimawariProcessorApp:
             self.messages.put(("error", str(exc)))
 
     def _poll_messages(self) -> None:
-        # Reschedule unconditionally so a handler exception can never permanently
-        # kill the poll loop (which would freeze the GUI while the queue keeps
-        # filling). Each message is handled in its own try/except so one bad
-        # payload cannot prevent the rest of the queue from being drained.
+        # Reschedule unless the window is closing, so a handler exception can
+        # never permanently kill the poll loop. Each message is handled in its
+        # own try/except so one bad payload cannot block the rest of the queue.
+        # Log lines are batched into one widget update per tick (inserting and
+        # scrolling per line made long runs sluggish).
+        if getattr(self, "_closing", False):
+            return
+        pending_logs: list[str] = []
         try:
-            while True:
+            for _ in range(GUI_POLL_MAX_MESSAGES):
                 try:
                     kind, payload = self.messages.get_nowait()
                 except queue.Empty:
                     break
+                if kind == "log":
+                    pending_logs.append(str(payload))
+                    continue
+                if pending_logs:
+                    self._append_log_lines(pending_logs)
+                    pending_logs = []
                 try:
                     self._handle_message(kind, payload)
                 except Exception as exc:  # noqa: BLE001 - must not kill the poll loop
                     LOG.exception("Failed to handle GUI message %r: %s", kind, exc)
+            if pending_logs:
+                self._append_log_lines(pending_logs)
+        except Exception as exc:  # noqa: BLE001
+            LOG.exception("GUI poll loop error: %s", exc)
         finally:
-            self.root.after(100, self._poll_messages)
+            if not getattr(self, "_closing", False):
+                try:
+                    self._poll_after_id = self.root.after(100, self._poll_messages)
+                except Exception:  # noqa: BLE001 - root destroyed
+                    pass
 
     def _handle_message(self, kind: str, payload: object) -> None:
 
             if kind == "log":
                 self._append_log(str(payload))
+            elif kind == "update_done":
+                ok, result = payload  # type: ignore[misc]
+                self._update_finished(bool(ok), result)
+            elif kind == "quick_fix_done":
+                summary, error = payload  # type: ignore[misc]
+                self._quick_fix_update_finished(summary, error)
             elif kind == "progress":
                 message, current, total = payload  # type: ignore[misc]
                 eta_text = self.progress_eta_estimator.update(str(message), current, total)
@@ -11573,6 +14770,7 @@ class HimawariProcessorApp:
                 outputs = payload
                 self.last_outputs = list(outputs)
                 self._set_running(False)
+                self._refresh_temp_cache_summary()
                 self.progress_var.set(100)
                 self.status_var.set("Done")
                 self.phase_var.set("Done")
@@ -11620,8 +14818,7 @@ class HimawariProcessorApp:
                 self._append_log(f"Connectivity test failed: {payload}")
                 messagebox.showerror("Data host connectivity", str(payload))
             elif kind == "preview_done":
-                if not self.is_running:
-                    self.preview_button.configure(state="normal")
+                self._finish_preview_run()
                 outputs = list(payload) if payload else []
                 self.status_var.set("Quick Look ready")
                 self.phase_var.set("Ready")
@@ -11633,8 +14830,7 @@ class HimawariProcessorApp:
                     self._append_log("Quick Look finished but produced no image.")
                     messagebox.showinfo("Quick Look", "The preview finished but produced no image.")
             elif kind == "preview_error":
-                if not self.is_running:
-                    self.preview_button.configure(state="normal")
+                self._finish_preview_run()
                 self.status_var.set("Quick Look failed")
                 self.phase_var.set("Ready")
                 self._append_log(f"Quick Look failed: {payload}")
@@ -11660,6 +14856,24 @@ class HimawariProcessorApp:
                 self.status_var.set("Scan lookup failed")
                 self._append_log(f"Recent FLDK scan lookup failed: {payload}")
                 messagebox.showerror("Scan lookup failed", str(payload))
+            elif kind == "storm_center":
+                btn = getattr(self, "center_typhoon_button", None)
+                if btn is not None and not self.is_running:
+                    btn.configure(state="normal")
+                updated_cfg, summary_text = payload  # type: ignore[misc]
+                self._set_config_vars(updated_cfg)
+                self.area_preset_var.set(AREA_PRESET_CUSTOM)
+                self._write_current_settings()
+                self.status_var.set("Centered on active storm")
+                self._append_log(summary_text)
+                messagebox.showinfo("Center on Active Storm", summary_text)
+            elif kind == "storm_center_error":
+                btn = getattr(self, "center_typhoon_button", None)
+                if btn is not None and not self.is_running:
+                    btn.configure(state="normal")
+                self.status_var.set("No active storm found")
+                self._append_log(f"Center on Active Storm: {payload}")
+                messagebox.showwarning("Center on Active Storm", str(payload))
             elif kind == "canceled":
                 self._sync_runtime_run_state()
                 self._set_running(False)
@@ -11722,15 +14936,60 @@ class HimawariProcessorApp:
             self._append_log(message)
 
     def _append_log(self, message: str) -> None:
+        self._append_log_lines([message])
+
+    def _append_log_lines(self, messages: list[str]) -> None:
+        """Append one or more lines to the log widget in a single redraw.
+
+        The widget is capped at GUI_LOG_MAX_LINES so long timelapse / batch runs
+        cannot grow the Tk text buffer (and the copy made for error reports)
+        without bound.
+        """
+        if not messages:
+            return
         if not hasattr(self, "log_text"):
             if not hasattr(self, "pending_log_messages"):
                 self.pending_log_messages = []
-            self.pending_log_messages.append(message)
+            self.pending_log_messages.extend(messages)
+            # Keep the pre-widget buffer bounded too.
+            if len(self.pending_log_messages) > GUI_LOG_MAX_LINES:
+                del self.pending_log_messages[: len(self.pending_log_messages) - GUI_LOG_MAX_LINES]
             return
-        self.log_text.configure(state="normal")
-        self.log_text.insert("end", message + "\n")
-        self.log_text.see("end")
-        self.log_text.configure(state="disabled")
+        try:
+            self.log_text.configure(state="normal")
+            for message in messages:
+                lower = message.lower()
+                if any(tok in lower for tok in (" error ", "failed", "traceback", "exception", "could not", "invalid")):
+                    body_tag = "err"
+                elif any(tok in lower for tok in (" warning ", "warn", "coarsened", "unavailable", "canceled", "skipped")):
+                    body_tag = "warn"
+                elif any(tok in lower for tok in ("finished", "done", "saved:", "ready", "reachable", "update complete", "selected")):
+                    body_tag = "ok"
+                else:
+                    body_tag = "info"
+                if len(message) >= 9 and message[2] == ":" and message[5] == ":" and message[8] == " ":
+                    self.log_text.insert("end", message[:9], ("ts",))
+                    self.log_text.insert("end", message[9:] + "\n", (body_tag,))
+                else:
+                    self.log_text.insert("end", message + "\n", (body_tag,))
+            self._trim_log_widget()
+            self.log_text.see("end")
+            self.log_text.configure(state="disabled")
+        except tk.TclError:
+            # Widget already destroyed (window closing) - nothing to show.
+            pass
+
+    def _trim_log_widget(self) -> None:
+        try:
+            line_count = int(str(self.log_text.index("end-1c")).split(".")[0])
+        except Exception:  # noqa: BLE001 - mocks / destroyed widgets
+            return
+        excess = line_count - GUI_LOG_MAX_LINES
+        if excess > 0:
+            try:
+                self.log_text.delete("1.0", f"{excess + 1}.0")
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def launch_gui() -> None:
@@ -11743,6 +15002,7 @@ def launch_gui() -> None:
             "or use the command-line interface:  python himawari_cli.py --menu\n"
             "or the text interface:               python himawari_tui.py"
         )
+    enable_windows_dpi_awareness()
     try:
         from tkinterdnd2 import TkinterDnD  # type: ignore
 
