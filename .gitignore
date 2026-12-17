@@ -37,6 +37,7 @@ out.tif.json
 *.tif
 *.jpg
 *.jpeg
+*.webp
 *.pgw
 *.tfw
 *.jgw
@@ -47,10 +48,14 @@ out.tif.json
 *.png.json
 *.tif.json
 *.tiff.json
+*.webp.json
 
 # Partial / in-progress downloads and temp writes
 *.part
 
+# Local AI / editor scratch folders
+.continue/
+.opencode/
 
 # Temporary smoke tests
 test_quick.py
