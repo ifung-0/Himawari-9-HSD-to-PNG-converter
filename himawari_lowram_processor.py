@@ -906,6 +906,7 @@ class RunSummary:
     estimated_seconds: float | None = None
     segments_per_frame: int | None = None
     all_segments_per_frame: int | None = None
+    time_estimate: "RunTimeEstimate | None" = None
 
     def display_text(self) -> str:
         frame_word = "frame" if self.frames == 1 else "frames"
@@ -921,6 +922,8 @@ class RunSummary:
                 f" (segment-aware: {self.segments_per_frame} of {self.all_segments_per_frame} "
                 f"per band, skipping {saved})"
             )
+        if self.time_estimate is not None and self.time_estimate.cached_segments > 0:
+            download_line += f" [{self.time_estimate.cached_segments} already cached]"
         lines = [
             f"Source: {self.source}",
             f"Product: {self.product}",
@@ -929,7 +932,9 @@ class RunSummary:
             download_line,
             f"Output: {self.output}",
         ]
-        if self.estimated_seconds is not None:
+        if self.time_estimate is not None:
+            lines.append(f"Estimated time: {self.time_estimate.format_breakdown()}")
+        elif self.estimated_seconds is not None:
             lines.append(f"Estimated time: ~{format_estimated_duration(self.estimated_seconds)} (rough)")
         if self.warnings:
             lines.append("")
@@ -2791,6 +2796,56 @@ def format_estimated_duration(seconds: float | int) -> str:
     return f"about {hours}h {remainder_minutes:02d}m"
 
 
+def _format_compact_seconds(seconds: float | int) -> str:
+    total = max(0, int(round(float(seconds))))
+    if total < 60:
+        return f"{total}s"
+    if total < 3600:
+        mins, secs = divmod(total, 60)
+        return f"{mins}m {secs:02d}s" if secs else f"{mins}m"
+    hours, rem = divmod(total, 3600)
+    mins = rem // 60
+    return f"{hours}h {mins:02d}m" if mins else f"{hours}h"
+
+
+@dataclass(frozen=True)
+class RunTimeEstimate:
+    """Structured pre-run wall-clock time estimate (download + render + assembly)."""
+
+    total_seconds: float
+    download_seconds: float
+    render_seconds: float
+    assembly_seconds: float
+    frames: int
+    total_segments: int
+    cached_segments: int
+    missing_segments: int
+    output_megapixels: float
+
+    def format_short(self) -> str:
+        return f"~{format_estimated_duration(self.total_seconds)}"
+
+    def format_breakdown(self) -> str:
+        parts: list[str] = []
+        if self.total_segments > 0:
+            if self.missing_segments == 0:
+                parts.append(f"all {self.total_segments} segs cached")
+            elif self.cached_segments > 0:
+                parts.append(
+                    f"download ~{_format_compact_seconds(self.download_seconds)} "
+                    f"[{self.missing_segments} new / {self.cached_segments} cached]"
+                )
+            else:
+                parts.append(
+                    f"download ~{_format_compact_seconds(self.download_seconds)} "
+                    f"[{self.missing_segments} segs]"
+                )
+        parts.append(f"render ~{_format_compact_seconds(self.render_seconds)}")
+        if self.assembly_seconds > 0.5:
+            parts.append(f"assemble ~{_format_compact_seconds(self.assembly_seconds)}")
+        return f"~{format_estimated_duration(self.total_seconds)} ({', '.join(parts)})"
+
+
 def estimate_run_seconds(
     config: ProcessorConfig,
     frame_count: int,
@@ -2817,28 +2872,247 @@ def estimate_run_seconds(
     return float(download_seconds + render_seconds + assembly_seconds)
 
 
+def estimate_run_time(
+    config: ProcessorConfig,
+    temp_dir: Path | None = None,
+) -> RunTimeEstimate:
+    """Compute a cache-aware pre-run duration breakdown for ``config``."""
+    resolved = layer_defaults_config(config)
+    info = parse_url(resolved.user_url)
+    start = datetime.strptime(info.timestamp, "%Y%m%d_%H%M")
+    steps = frame_datetimes(start, resolved.mode, resolved.hours_back, resolved.interval_minutes)
+    bands = required_bands(
+        resolved.composite_choice,
+        use_night_fallback=resolved.use_night_fallback,
+        night_fallback_mode=resolved.night_fallback_mode,
+    )
+    selected_segments = segments_for_flat_bounds(info, resolved)
+    segments_per_frame = len(selected_segments) if selected_segments is not None else int(info.total_segments)
+    frame_count = len(steps)
+    total_segments = frame_count * len(bands) * segments_per_frame
+
+    # Fast cache probe (sampled when a huge timelapse has >400 segments so UI stays instant).
+    cache_root = temp_dir or TEMP_DIR
+    cached_segments = 0
+    if total_segments > 0 and cache_root.is_dir():
+        if total_segments <= 400:
+            for dt in steps:
+                tasks = make_download_tasks(info, dt, bands, cache_root, segment_numbers=selected_segments)
+                for task in tasks:
+                    try:
+                        if task.destination.is_file() and task.destination.stat().st_size > 0:
+                            cached_segments += 1
+                    except OSError:
+                        pass
+        else:
+            sample_steps = steps[:4]
+            sample_total = 0
+            sample_cached = 0
+            for dt in sample_steps:
+                tasks = make_download_tasks(info, dt, bands, cache_root, segment_numbers=selected_segments)
+                sample_total += len(tasks)
+                for task in tasks:
+                    try:
+                        if task.destination.is_file() and task.destination.stat().st_size > 0:
+                            sample_cached += 1
+                    except OSError:
+                        pass
+            if sample_total > 0:
+                cached_segments = int(round(total_segments * (sample_cached / float(sample_total))))
+
+    missing_segments = max(0, total_segments - cached_segments)
+    workers = max(1, min(4, int(resolved.download_workers)))
+    download_seconds = (
+        math.ceil(missing_segments / workers) * ESTIMATE_SECONDS_PER_SEGMENT_DOWNLOAD
+        if resolved.auto_download and missing_segments > 0
+        else 0.0
+    )
+
+    output_megapixels = estimated_output_megapixels(resolved, info)
+    megapixels = max(0.0, min(float(output_megapixels), ESTIMATE_MAX_RENDER_MEGAPIXELS))
+    dask_factor = 0.85 if int(getattr(resolved, "dask_num_workers", 1) or 1) >= 2 else 1.0
+    gpu_factor = (
+        0.75
+        if getattr(resolved, "gpu_acceleration", False) and can_build_gpu_custom_composite(resolved.composite_choice)
+        else 1.0
+    )
+    overlay_overhead = 1.5 if should_style_output(resolved, resolved.composite_choice) else 0.0
+    per_frame_render = (
+        ESTIMATE_FRAME_FIXED_OVERHEAD
+        + megapixels * ESTIMATE_SECONDS_PER_MEGAPIXEL_RENDER * dask_factor * gpu_factor
+        + overlay_overhead
+    )
+    render_seconds = frame_count * per_frame_render
+    assembly_seconds = (
+        frame_count * ESTIMATE_TIMELAPSE_ASSEMBLY_PER_FRAME
+        if resolved.mode == "Timelapse" and frame_count > 1
+        else 0.0
+    )
+    total_seconds = float(download_seconds + render_seconds + assembly_seconds)
+    return RunTimeEstimate(
+        total_seconds=total_seconds,
+        download_seconds=float(download_seconds),
+        render_seconds=float(render_seconds),
+        assembly_seconds=float(assembly_seconds),
+        frames=frame_count,
+        total_segments=total_segments,
+        cached_segments=cached_segments,
+        missing_segments=missing_segments,
+        output_megapixels=output_megapixels,
+    )
+
+
+def estimate_true_color_set_time(
+    config: ProcessorConfig,
+    temp_dir: Path | None = None,
+) -> RunTimeEstimate:
+    """Estimate total duration for the 3 True Color styles batch (segments downloaded once)."""
+    base = true_color_style_base_config(config)
+    download_s = 0.0
+    render_s = 0.0
+    total_segs = 0
+    cached_segs = 0
+    missing_segs = 0
+    total_mp = 0.0
+    for idx, (_label, _suffix, overrides) in enumerate(TRUE_COLOR_STYLE_SET):
+        cell_cfg = replace(base, **overrides)
+        est = estimate_run_time(cell_cfg, temp_dir=temp_dir)
+        if idx == 0:
+            # First cell downloads the full-disk bands; subsequent flat cells reuse them from Temp.
+            download_s = est.download_seconds
+            total_segs = est.total_segments
+            cached_segs = est.cached_segments
+            missing_segs = est.missing_segments
+        render_s += est.render_seconds
+        total_mp += est.output_megapixels
+    return RunTimeEstimate(
+        total_seconds=download_s + render_s,
+        download_seconds=download_s,
+        render_seconds=render_s,
+        assembly_seconds=0.0,
+        frames=len(TRUE_COLOR_STYLE_SET),
+        total_segments=total_segs,
+        cached_segments=cached_segs,
+        missing_segments=missing_segs,
+        output_megapixels=total_mp,
+    )
+
+
+def estimate_batch_time(
+    base_config: ProcessorConfig,
+    jobs: list[himawari_batch.BatchJob],
+    temp_dir: Path | None = None,
+) -> RunTimeEstimate:
+    """Estimate total duration for a multi-job batch queue sharing the temp cache."""
+    if not jobs:
+        return RunTimeEstimate(0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, 0.0)
+    seen_bands: set[str] = set()
+    download_s = 0.0
+    render_s = 0.0
+    assembly_s = 0.0
+    total_frames = 0
+    total_segs = 0
+    cached_segs = 0
+    missing_segs = 0
+    total_mp = 0.0
+    for job in jobs:
+        job_cfg = replace(base_config, **job.overrides)
+        est = estimate_run_time(job_cfg, temp_dir=temp_dir)
+        bands = set(
+            required_bands(
+                job_cfg.composite_choice,
+                use_night_fallback=job_cfg.use_night_fallback,
+                night_fallback_mode=job_cfg.night_fallback_mode,
+            )
+        )
+        new_bands = bands - seen_bands
+        if new_bands and bands:
+            ratio = len(new_bands) / float(len(bands))
+            download_s += est.download_seconds * ratio
+            total_segs += int(round(est.total_segments * ratio))
+            cached_segs += int(round(est.cached_segments * ratio))
+            missing_segs += int(round(est.missing_segments * ratio))
+        seen_bands |= bands
+        render_s += est.render_seconds
+        assembly_s += est.assembly_seconds
+        total_frames += est.frames
+        total_mp += est.output_megapixels
+    return RunTimeEstimate(
+        total_seconds=download_s + render_s + assembly_s,
+        download_seconds=download_s,
+        render_seconds=render_s,
+        assembly_seconds=assembly_s,
+        frames=total_frames,
+        total_segments=total_segs,
+        cached_segments=cached_segs,
+        missing_segments=missing_segs,
+        output_megapixels=total_mp,
+    )
+
+
 class ProgressEtaEstimator:
     def __init__(self, clock: Callable[[], float] | None = None, min_elapsed_seconds: float = 1.0) -> None:
         self.clock = clock or time.monotonic
         self.min_elapsed_seconds = min_elapsed_seconds
         self._started_at: float | None = None
+        self._run_started_at: float | None = None
+        self._estimated_total_seconds: float | None = None
         self._last_current: int | None = None
         self._last_total: int | None = None
         self._last_phase: str | None = None
         self._smoothed_rate: float | None = None
 
-    def reset(self) -> None:
+    def reset(self, estimated_total_seconds: float | None = None) -> None:
         self._started_at = None
+        self._run_started_at = None
+        self._estimated_total_seconds = (
+            float(estimated_total_seconds)
+            if estimated_total_seconds is not None and estimated_total_seconds > 0
+            else None
+        )
         self._last_current = None
         self._last_total = None
         self._last_phase = None
         self._smoothed_rate = None
+
+    def start_run(self, estimated_total_seconds: float | None = None) -> None:
+        self.reset(estimated_total_seconds=estimated_total_seconds)
+
+    def elapsed_seconds(self) -> float | None:
+        if self._run_started_at is None:
+            return None
+        return max(0.0, self.clock() - self._run_started_at)
+
+    def format_live_eta(self, message: str, current: int | None = None, total: int | None = None) -> str | None:
+        """Return measured phase ETA, or elapsed + remaining pre-run estimate for non-numeric phases.
+
+        Calls ``self.clock()`` at most once per progress tick.
+        """
+        if current is not None and total is not None and total > 0:
+            measured = self.update(message, current, total)
+            if measured:
+                return measured
+            return None
+        # Non-numeric phase (e.g. Satpy Resampling / Saving)
+        now = self.clock()
+        if self._run_started_at is None:
+            self._run_started_at = now
+        elapsed = max(0.0, now - self._run_started_at)
+        if elapsed >= 2.0:
+            if self._estimated_total_seconds is not None:
+                remaining = self._estimated_total_seconds - elapsed
+                if remaining >= 5.0:
+                    return f"elapsed {_format_compact_seconds(elapsed)} \u2022 est. ~{_format_compact_seconds(remaining)} left"
+            return f"elapsed {_format_compact_seconds(elapsed)}"
+        return None
 
     def update(self, message: str, current: int | None = None, total: int | None = None) -> str | None:
         if current is None or total is None or total <= 0:
             return None
         phase = phase_from_progress_message(message)
         now = self.clock()
+        if self._run_started_at is None:
+            self._run_started_at = now
         current_int = max(0, int(current))
         total_int = max(1, int(total))
         if (
@@ -3327,8 +3601,17 @@ def is_visible_dark(
         if direct_flat_map:
             sampled_band = direct_flat_map_sample_band(scene[band], sample_area)
         else:
-            sampled = scene.resample(sample_area, resampler="nearest", radius_of_influence=10000)
-            sampled_band = sampled[band]
+            raw_band = scene[band]
+            shape = getattr(raw_band, "shape", ())
+            if len(shape) == 2 and shape[0] > 0 and shape[1] > 0:
+                # Strided native subsample avoids building a 484M-pixel KD-tree
+                # just to check whether the Earth disk is sunlit (~0.5s vs 9 min).
+                step_y = max(1, int(shape[0]) // NIGHT_CHECK_SAMPLE_PIXELS)
+                step_x = max(1, int(shape[1]) // NIGHT_CHECK_SAMPLE_PIXELS)
+                sampled_band = raw_band[::step_y, ::step_x]
+            else:
+                sampled = scene.resample(sample_area, resampler="nearest", radius_of_influence=10000)
+                sampled_band = sampled[band]
         result, max_value, bright_fraction, valid_pixels = visible_sample_is_dark(sampled_band)
         LOG.info(
             "Night check: center %s max reflectance %.4f, bright %.2f%% of %s valid px -> %s",
@@ -6975,26 +7258,53 @@ def load_bands(scene: Scene, bands: Iterable[str]) -> None:
         scene.load([band], calibration=calibration_for_band(band))
 
 
+def _release_scene_like(obj: object) -> None:
+    """Release dataset references held by either a ``dict`` or a Satpy ``Scene``."""
+    if isinstance(obj, dict):
+        obj.clear()
+        return
+    internal = getattr(obj, "_datasets", None)
+    if hasattr(internal, "clear"):
+        try:
+            internal.clear()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def resample_scene_low_ram(
     scene: Scene,
     target_area: AreaDefinition,
     config: ProcessorConfig,
     datasets: Iterable[str] | None = None,
 ) -> Scene:
+    effective_datasets: Iterable[str] | None = datasets
+    if effective_datasets is not None and isinstance(scene, Scene):
+        # Satpy composites whose prerequisites differ in resolution (such as
+        # true_color_reproduction: 500m B03 + 1km B01/B02/B04) are held in
+        # scene.wishlist until resample() runs. Passing datasets=[...] when an
+        # uncomputed composite is listed makes Satpy's Scene.copy() raise
+        # KeyError before generating it; passing datasets=None resamples all
+        # loaded bands/prerequisites and builds the composite cleanly.
+        try:
+            missing_uncomputed = any(name not in scene for name in effective_datasets)
+        except Exception:  # noqa: BLE001
+            missing_uncomputed = False
+        if missing_uncomputed:
+            effective_datasets = None
     if is_flat_map(config):
         return scene.resample(
             target_area,
-            datasets=datasets,
+            datasets=effective_datasets,
             resampler="nearest",
             radius_of_influence=10000,
         )
     resampler = config.resampler.lower()
     if resampler == "native":
-        return scene.resample(target_area, datasets=datasets, resampler="native")
+        return scene.resample(target_area, datasets=effective_datasets, resampler="native")
     if resampler == "nearest":
         return scene.resample(
             target_area,
-            datasets=datasets,
+            datasets=effective_datasets,
             resampler="nearest",
             radius_of_influence=10000,
         )
@@ -7391,9 +7701,12 @@ def save_satpy_dataset_output(
     )
     if not should_style_output(config, active):
         return saved_path
+    target_area = resampled[dataset_name].attrs["area"]
+    _release_scene_like(resampled)
+    gc.collect()
     return apply_flat_map_visual_overlays(
         saved_path,
-        resampled[dataset_name].attrs["area"],
+        target_area,
         config,
         scan_time,
         active,
@@ -7480,7 +7793,8 @@ def save_custom_composite_output(
         output_path = write_rgb_geotiff_low_ram(dataset, output_path, master_area)
         # Drop the Dask/xarray scene graph before loading the raster back in
         # for overlay styling so the two never coexist in RAM.
-        resampled.clear()
+        _release_scene_like(resampled)
+        resampled = None
         dataset = None
         gc.collect()
         output_path = apply_flat_map_visual_overlays(
@@ -7499,7 +7813,8 @@ def save_custom_composite_output(
             raise RuntimeError(f"GeoTIFF output is invalid after direct RGB write: {reason}.")
     elif output_path.suffix.lower() == ".png" and is_rgb_dataarray(dataset):
         output_path = write_rgb_png_low_ram(dataset, output_path)
-        resampled.clear()
+        _release_scene_like(resampled)
+        resampled = None
         dataset = None
         gc.collect()
         if not is_flat_map(config):
@@ -7533,7 +7848,8 @@ def save_custom_composite_output(
                 degenerate, retry_reason = rgb_geotiff_is_degenerate(output_path)
                 if degenerate:
                     raise RuntimeError(f"GeoTIFF output is invalid after retry: {retry_reason}.")
-        resampled.clear()
+        _release_scene_like(resampled)
+        resampled = None
         dataset = None
         gc.collect()
         output_path = apply_flat_map_visual_overlays(
@@ -8302,14 +8618,8 @@ def build_run_summary(config: ProcessorConfig) -> RunSummary:
     selected_segments = segments_for_flat_bounds(info, config)
     segments_per_frame = len(selected_segments) if selected_segments is not None else all_segments_per_frame
     total_segments = len(steps) * len(bands) * segments_per_frame
-    output_megapixels = estimated_output_megapixels(config, info)
-    estimated_seconds = estimate_run_seconds(
-        config,
-        frame_count=len(steps),
-        band_count=len(bands),
-        segments_per_frame=segments_per_frame,
-        output_megapixels=output_megapixels,
-    )
+    time_estimate = estimate_run_time(config, TEMP_DIR)
+    estimated_seconds = time_estimate.total_seconds
     warnings: list[str] = []
     if config.mode == "Timelapse" and config.composite_choice in QUALITY_CRITICAL_COMPOSITES:
         warnings.append("True color timelapses can be slow and memory-sensitive; IR products are safer.")
@@ -8350,6 +8660,7 @@ def build_run_summary(config: ProcessorConfig) -> RunSummary:
         estimated_seconds=estimated_seconds,
         segments_per_frame=segments_per_frame,
         all_segments_per_frame=all_segments_per_frame,
+        time_estimate=time_estimate,
     )
 
 
@@ -10770,11 +11081,15 @@ class RegionPickerDialog:
             highlightbackground=UI_COLORS["border_strong"],
             cursor="crosshair",
         )
-        self.canvas.pack()
+        self._canvas_w = float(self.CANVAS_W)
+        self._canvas_h = float(self.CANVAS_H)
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.bind("<Configure>", self._on_canvas_resize)
         self.canvas.bind("<ButtonPress-1>", self._on_press)
         self.canvas.bind("<B1-Motion>", self._on_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
         self.canvas.bind("<Motion>", self._on_motion)
+        self.window.minsize(560, 420)
 
         info_row = ttk.Frame(container)
         info_row.pack(fill="x", pady=(8, 6))
@@ -10808,19 +11123,32 @@ class RegionPickerDialog:
         self.cursor_coord_var.set(f"Cursor: {abs(lat):.1f}°{lat_hemi}, {self._lon_label(round(lon, 1))}")
 
     # -- coordinate helpers --------------------------------------------
+    def _on_canvas_resize(self, event: tk.Event) -> None:
+        new_w = max(240.0, float(getattr(event, "width", self.CANVAS_W)))
+        new_h = max(160.0, float(getattr(event, "height", self.CANVAS_H)))
+        if abs(new_w - self._canvas_w) < 2.0 and abs(new_h - self._canvas_h) < 2.0:
+            return
+        self._canvas_w = new_w
+        self._canvas_h = new_h
+        self.canvas.delete("all")
+        self._box_id = None
+        self._draw_base_map()
+        if self._selection is not None:
+            self._draw_selection_box()
+
     def _lon_to_x(self, lon: float) -> float:
-        return (lon - self.LON_MIN) / (self.LON_MAX - self.LON_MIN) * self.CANVAS_W
+        return (lon - self.LON_MIN) / (self.LON_MAX - self.LON_MIN) * self._canvas_w
 
     def _lat_to_y(self, lat: float) -> float:
-        return (self.LAT_MAX - lat) / (self.LAT_MAX - self.LAT_MIN) * self.CANVAS_H
+        return (self.LAT_MAX - lat) / (self.LAT_MAX - self.LAT_MIN) * self._canvas_h
 
     def _x_to_lon(self, x: float) -> float:
-        clamped = max(0.0, min(self.CANVAS_W, x))
-        return self.LON_MIN + (clamped / self.CANVAS_W) * (self.LON_MAX - self.LON_MIN)
+        clamped = max(0.0, min(self._canvas_w, x))
+        return self.LON_MIN + (clamped / self._canvas_w) * (self.LON_MAX - self.LON_MIN)
 
     def _y_to_lat(self, y: float) -> float:
-        clamped = max(0.0, min(self.CANVAS_H, y))
-        return self.LAT_MAX - (clamped / self.CANVAS_H) * (self.LAT_MAX - self.LAT_MIN)
+        clamped = max(0.0, min(self._canvas_h, y))
+        return self.LAT_MAX - (clamped / self._canvas_h) * (self.LAT_MAX - self.LAT_MIN)
 
     @staticmethod
     def _lon_label(lon: float) -> str:
@@ -10836,14 +11164,14 @@ class RegionPickerDialog:
         # Graticule first (faint), under the landmasses.
         for lon in range(60, 221, 20):
             x = self._lon_to_x(lon)
-            canvas.create_line(x, 0, x, self.CANVAS_H, fill="#132946")
-            canvas.create_text(x, self.CANVAS_H - 9, text=self._lon_label(lon), fill="#7aa2cc", font=(UI_FONT_FAMILY, 8))
+            canvas.create_line(x, 0, x, self._canvas_h, fill="#132946")
+            canvas.create_text(x, self._canvas_h - 9, text=self._lon_label(lon), fill="#7aa2cc", font=(UI_FONT_FAMILY, 8))
         for lat in range(-80, 81, 20):
             y = self._lat_to_y(lat)
-            canvas.create_line(0, y, self.CANVAS_W, y, fill="#132946")
+            canvas.create_line(0, y, self._canvas_w, y, fill="#132946")
             canvas.create_text(18, y, text=f"{lat}°", fill="#7aa2cc", font=(UI_FONT_FAMILY, 8))
         equator_y = self._lat_to_y(0)
-        canvas.create_line(0, equator_y, self.CANVAS_W, equator_y, fill="#244d7a")
+        canvas.create_line(0, equator_y, self._canvas_w, equator_y, fill="#244d7a")
         # Continents and islands so the user can see what they are selecting.
         self._draw_landmasses()
         # Himawari full-disk coverage outline + sub-satellite point on top.
@@ -10877,7 +11205,7 @@ class RegionPickerDialog:
         for text, lon, lat in SIMPLIFIED_LAND_LABELS:
             x = self._lon_to_x(lon)
             y = self._lat_to_y(lat)
-            if 2 <= x <= self.CANVAS_W - 2 and 2 <= y <= self.CANVAS_H - 2:
+            if 2 <= x <= self._canvas_w - 2 and 2 <= y <= self._canvas_h - 2:
                 self.canvas.create_text(
                     x, y, text=text, fill="#cbd5e1", font=(UI_FONT_FAMILY, 8, "bold")
                 )
@@ -11007,6 +11335,64 @@ class RegionPickerDialog:
         self.window.destroy()
 
 
+class _ResponsiveButtonBar(ttk.Frame):
+    """Flow-wrapping toolbar that cleanly wraps buttons onto extra rows when narrowed."""
+
+    def __init__(self, parent: tk.Widget, hgap: int = 6, vgap: int = 5, **kwargs: object) -> None:
+        super().__init__(parent, **kwargs)
+        self._items: list[tk.Widget] = []
+        self._hgap = hgap
+        self._vgap = vgap
+        self._last_layout_width = -1
+        self._reflow_after_id: str | None = None
+        self.bind("<Configure>", self._schedule_reflow)
+
+    def add(self, widget: tk.Widget) -> tk.Widget:
+        self._items.append(widget)
+        return widget
+
+    def _schedule_reflow(self, event: tk.Event | None = None) -> None:
+        width = int(getattr(event, "width", 0) or self.winfo_width() or 0)
+        if width < 80 or abs(width - self._last_layout_width) < 8:
+            return
+        if self._reflow_after_id is not None:
+            try:
+                self.after_cancel(self._reflow_after_id)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self._reflow_after_id = self.after_idle(lambda w=width: self.reflow(w))
+        except Exception:  # noqa: BLE001
+            self._reflow_after_id = None
+
+    def reflow(self, available_width: int | None = None) -> None:
+        self._reflow_after_id = None
+        if not self.winfo_exists() or not self._items:
+            return
+        avail = int(available_width or self.winfo_width() or 900)
+        if avail < 80:
+            return
+        self._last_layout_width = avail
+        row = 0
+        col = 0
+        used_w = 0
+        for child in self._items:
+            try:
+                req_w = max(48, int(child.winfo_reqwidth()))
+            except Exception:  # noqa: BLE001
+                req_w = 90
+            needed = req_w if col == 0 else (req_w + self._hgap)
+            if col > 0 and (used_w + needed) > avail:
+                row += 1
+                col = 0
+                used_w = 0
+            pad_left = 0 if col == 0 else self._hgap
+            pad_top = 0 if row == 0 else self._vgap
+            child.grid(row=row, column=col, sticky="w", padx=(pad_left, 0), pady=(pad_top, 0))
+            used_w += req_w if col == 0 else (req_w + self._hgap)
+            col += 1
+
+
 class HimawariProcessorApp:
     def __init__(self, root: tk.Tk) -> None:
         initial_config, loaded_output_dir, loaded_temp_dir = self._load_initial_settings()
@@ -11017,7 +11403,7 @@ class HimawariProcessorApp:
 
         self.root = root
         self.root.title(f"{APP_DISPLAY_NAME} v{APP_VERSION}")
-        fit_window_geometry(self.root, 1140, 860, 880, 600)
+        fit_window_geometry(self.root, 1140, 860, 620, 480)
         self.messages: queue.Queue[tuple[str, object]] = queue.Queue()
         self.worker: threading.Thread | None = None
         self.is_running = False
@@ -11104,6 +11490,10 @@ class HimawariProcessorApp:
         self.setup_status_var = tk.StringVar(value="")
         self.phase_var = tk.StringVar(value="Ready")
         self.run_summary_var = tk.StringVar(value="")
+        self.eta_estimate_var = tk.StringVar(value="Est. —")
+        self._last_time_estimate: RunTimeEstimate | None = None
+        self._split_ratio: float = 0.5
+        self._split_resize_after_id: str | None = None
         self.selected_recent_run_id = ""
         self.output_dir_var = tk.StringVar(value=str(OUTPUT_DIR))
         self.temp_dir_var = tk.StringVar(value=str(TEMP_DIR))
@@ -11259,13 +11649,35 @@ class HimawariProcessorApp:
         return max(minimum_pane_height, min(desired, total_height - minimum_pane_height))
 
     def _configure_main_split(self) -> None:
-        old_id = getattr(self, "_sash_after_id", None)
-        if old_id:
+        for attr in ("_sash_after_id", "_split_resize_after_id"):
+            old_id = getattr(self, attr, None)
+            if old_id:
+                try:
+                    self.root.after_cancel(old_id)
+                except Exception:  # noqa: BLE001
+                    pass
+                setattr(self, attr, None)
+
+        if not hasattr(self, "_split_ratio"):
+            self._split_ratio = 0.5
+        self._split_initialized = False
+        self._last_pane_height = 0
+
+        def apply_split(height: int) -> None:
+            if getattr(self, "_closing", False):
+                return
+            if hasattr(self.main_pane, "winfo_exists") and not self.main_pane.winfo_exists():
+                return
+            if height < 180:
+                return
+            min_pane = min(130, max(70, height // 4))
+            ratio = max(0.22, min(0.82, float(getattr(self, "_split_ratio", 0.5))))
+            target = max(min_pane, min(int(round(height * ratio)), height - min_pane))
             try:
-                self.root.after_cancel(old_id)
+                self.main_pane.sashpos(0, target)
+                self._last_pane_height = height
             except Exception:  # noqa: BLE001
                 pass
-            self._sash_after_id = None
 
         def set_initial_sash(attempt: int = 0) -> None:
             self._sash_after_id = None
@@ -11277,19 +11689,54 @@ class HimawariProcessorApp:
             if height < 360 and attempt < 20:
                 self._sash_after_id = self.root.after(50, lambda: set_initial_sash(attempt + 1))
                 return
-            self.main_pane.sashpos(0, self._initial_split_position(height))
+            self._split_initialized = True
+            self.main_pane.sashpos(0, self._initial_split_position(height, ratio=self._split_ratio))
+            self._last_pane_height = height
 
+        def on_sash_drag_release(_event: tk.Event) -> None:
+            if not self._split_initialized or getattr(self, "_closing", False):
+                return
+            try:
+                height = int(self.main_pane.winfo_height())
+                if height >= 200:
+                    pos = int(self.main_pane.sashpos(0))
+                    if 60 <= pos <= height - 60:
+                        self._split_ratio = max(0.22, min(0.82, pos / float(height)))
+            except Exception:  # noqa: BLE001
+                pass
+
+        def on_pane_configure(event: tk.Event) -> None:
+            if not self._split_initialized or getattr(self, "_closing", False):
+                return
+            new_h = int(getattr(event, "height", 0) or 0)
+            if new_h < 180 or abs(new_h - self._last_pane_height) < 6:
+                return
+            pending = getattr(self, "_split_resize_after_id", None)
+            if pending:
+                try:
+                    self.root.after_cancel(pending)
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                self._split_resize_after_id = self.root.after_idle(lambda h=new_h: apply_split(h))
+            except Exception:  # noqa: BLE001
+                self._split_resize_after_id = None
+
+        if hasattr(self.main_pane, "bind"):
+            self.main_pane.bind("<ButtonRelease-1>", on_sash_drag_release, add="+")
+            self.main_pane.bind("<Configure>", on_pane_configure, add="+")
         self._sash_after_id = self.root.after_idle(set_initial_sash)
 
     def _reset_root_for_rebuild(self) -> None:
         """Clear previous widgets so calling ``_build_ui()`` again never stacks UI."""
-        sash_id = getattr(self, "_sash_after_id", None)
-        if sash_id:
-            try:
-                self.root.after_cancel(sash_id)
-            except Exception:  # noqa: BLE001
-                pass
-            self._sash_after_id = None
+        for attr in ("_sash_after_id", "_split_resize_after_id"):
+            timer_id = getattr(self, attr, None)
+            if timer_id:
+                try:
+                    self.root.after_cancel(timer_id)
+                except Exception:  # noqa: BLE001
+                    pass
+                setattr(self, attr, None)
         for tip in getattr(self, "_tooltips", ()):
             try:
                 tip._hide()
@@ -11312,13 +11759,74 @@ class HimawariProcessorApp:
     @staticmethod
     def _bind_dynamic_wraplength(label: ttk.Label, container: tk.Widget, margin: int = 36) -> None:
         def _on_configure(event: tk.Event) -> None:
-            width = max(240, int(getattr(event, "width", 560)) - margin)
+            width = max(180, int(getattr(event, "width", 560)) - margin)
             try:
                 label.configure(wraplength=width)
             except Exception:  # noqa: BLE001
                 pass
 
         container.bind("<Configure>", _on_configure, add="+")
+
+    @staticmethod
+    def _bind_responsive_two_col(
+        container: tk.Widget,
+        left_card: tk.Widget,
+        right_card: tk.Widget,
+        row: int,
+        breakpoint: int = 840,
+        uniform: str = "",
+        weights: tuple[int, int] = (1, 1),
+        pady_bottom: int = 10,
+    ) -> None:
+        """Switch two side-by-side cards into a 1-column stack below ``breakpoint`` px."""
+        state = {"stacked": None}
+
+        def apply_layout(width: int) -> None:
+            if width < 120:
+                return
+            stacked = width < breakpoint
+            if state["stacked"] is stacked:
+                return
+            state["stacked"] = stacked
+            try:
+                if stacked:
+                    container.columnconfigure(0, weight=1, uniform="")
+                    container.columnconfigure(1, weight=0, uniform="")
+                    left_card.grid_configure(row=row, column=0, columnspan=2, padx=0, pady=(0, pady_bottom), sticky="nsew")
+                    right_card.grid_configure(row=row + 1, column=0, columnspan=2, padx=0, pady=(0, pady_bottom), sticky="nsew")
+                else:
+                    container.columnconfigure(0, weight=weights[0], uniform=uniform)
+                    container.columnconfigure(1, weight=weights[1], uniform=uniform)
+                    left_card.grid_configure(row=row, column=0, columnspan=1, padx=(0, 6), pady=(0, pady_bottom), sticky="nsew")
+                    right_card.grid_configure(row=row, column=1, columnspan=1, padx=(6, 0), pady=(0, pady_bottom), sticky="nsew")
+            except Exception:  # noqa: BLE001
+                pass
+
+        container.bind("<Configure>", lambda e: apply_layout(int(getattr(e, "width", 0) or 0)), add="+")
+
+    @staticmethod
+    def _bind_responsive_header(header: tk.Widget, brand_box: tk.Widget, tools: tk.Widget, breakpoint: int = 880) -> None:
+        state = {"stacked": None}
+
+        def on_cfg(event: tk.Event) -> None:
+            w = int(getattr(event, "width", 0) or 0)
+            if w < 120:
+                return
+            stacked = w < breakpoint
+            if state["stacked"] is stacked:
+                return
+            state["stacked"] = stacked
+            try:
+                if stacked:
+                    brand_box.grid_configure(row=0, column=0, columnspan=2, sticky="w")
+                    tools.grid_configure(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
+                else:
+                    brand_box.grid_configure(row=0, column=0, columnspan=1, sticky="w")
+                    tools.grid_configure(row=0, column=1, columnspan=1, sticky="e", pady=(0, 0))
+            except Exception:  # noqa: BLE001
+                pass
+
+        header.bind("<Configure>", on_cfg, add="+")
 
     def _make_color_picker_row(
         self,
@@ -11506,6 +12014,33 @@ class HimawariProcessorApp:
             except Exception:  # noqa: BLE001
                 pass
         self._refresh_readiness_pill()
+        self._refresh_eta_pill()
+
+    def _refresh_eta_pill(self, estimate: RunTimeEstimate | None = None) -> None:
+        if estimate is not None:
+            self._last_time_estimate = estimate
+        else:
+            estimate = getattr(self, "_last_time_estimate", None)
+        if estimate is not None:
+            text = f"\u23f1 {estimate.format_short()}"
+        else:
+            text = "\u23f1 Est. —"
+        if hasattr(self, "eta_estimate_var"):
+            self.eta_estimate_var.set(text)
+        pill = getattr(self, "_eta_pill", None)
+        if pill is None:
+            return
+        try:
+            if not pill.winfo_exists():
+                return
+            c = UI_COLORS
+            pill.configure(
+                text=text,
+                background=c["header_btn_bg"],
+                foreground=c["header_fg"],
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     def _refresh_readiness_pill(self, setup_status: SetupStatus | None = None) -> None:
         pill = getattr(self, "_readiness_pill", None)
@@ -11577,6 +12112,17 @@ class HimawariProcessorApp:
 
         header_tools = ttk.Frame(header, style="Header.TFrame")
         header_tools.grid(row=0, column=1, sticky="e")
+        self._eta_pill = tk.Label(
+            header_tools,
+            text="\u23f1 Est. —",
+            font=(UI_FONT_FAMILY, 9, "bold"),
+            padx=10,
+            pady=3,
+            background=UI_COLORS["header_btn_bg"],
+            foreground=UI_COLORS["header_fg"],
+            relief="flat",
+        )
+        self._eta_pill.grid(row=0, column=0, padx=(0, 8))
         self._readiness_pill = tk.Label(
             header_tools,
             text="● Ready",
@@ -11587,15 +12133,15 @@ class HimawariProcessorApp:
             foreground=UI_COLORS["success_fg"],
             relief="flat",
         )
-        self._readiness_pill.grid(row=0, column=0, padx=(0, 12))
+        self._readiness_pill.grid(row=0, column=1, padx=(0, 10))
         self.theme_toggle_button = ttk.Button(
             header_tools,
             text="☀ Light" if self._ui_theme == "dark" else "🌙 Dark",
             style="Header.TButton",
             command=self._toggle_ui_theme,
         )
-        self.theme_toggle_button.grid(row=0, column=1, padx=(0, 8))
-        ttk.Label(header_tools, text="View:", style="HeaderSub.TLabel").grid(row=0, column=2, padx=(2, 6))
+        self.theme_toggle_button.grid(row=0, column=2, padx=(0, 8))
+        ttk.Label(header_tools, text="View:", style="HeaderSub.TLabel").grid(row=0, column=3, padx=(2, 6))
         self.ui_mode_box = ttk.Combobox(
             header_tools,
             textvariable=self.ui_mode_var,
@@ -11603,16 +12149,17 @@ class HimawariProcessorApp:
             state="readonly",
             width=10,
         )
-        self.ui_mode_box.grid(row=0, column=3, padx=(0, 8))
+        self.ui_mode_box.grid(row=0, column=4, padx=(0, 8))
         self.ui_mode_box.bind("<<ComboboxSelected>>", lambda _event: self._refresh_ui_mode())
         self.update_app_button = ttk.Button(
             header_tools, text="Update App", style="Header.TButton", command=self._update_from_github
         )
-        self.update_app_button.grid(row=0, column=4, padx=(0, 6))
+        self.update_app_button.grid(row=0, column=5, padx=(0, 6))
         self.help_button = ttk.Button(
             header_tools, text="Help (?)", style="Header.TButton", command=self._open_help_window
         )
-        self.help_button.grid(row=0, column=5)
+        self.help_button.grid(row=0, column=6)
+        self._bind_responsive_header(header, brand_box, header_tools, breakpoint=920)
 
         # -- Main Split Workspace (Tabs + Activity Log) ---------------------
         self.main_pane = ttk.PanedWindow(self.root, orient="vertical")
@@ -11833,9 +12380,10 @@ class HimawariProcessorApp:
         summary_lbl.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(2, 0))
         self._bind_dynamic_wraplength(summary_lbl, timing_frame, margin=34)
 
-        # Card 4: Map Styling & Overlays
+        # Card 4: Map Styling & Overlays (row=3 leaves row 2 free when Cards 2 & 3 stack on narrow windows)
         options_card, options_frame = self._create_card(settings, "4. Map Styling & Overlays", "Theme, Borders, Labels & Tracks")
-        options_card.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        options_card.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        self._bind_responsive_two_col(settings, product_card, timing_card, row=1, breakpoint=840, uniform="setup_cols")
         options_frame.columnconfigure(0, weight=3)
         options_frame.columnconfigure(1, weight=2)
         options_frame.columnconfigure(2, weight=3)
@@ -12072,7 +12620,7 @@ class HimawariProcessorApp:
 
         # Card 5: Live Setup Status
         status_card, status_frame = self._create_card(settings, "5. Readiness & Setup Status")
-        status_card.grid(row=3, column=0, columnspan=2, sticky="ew")
+        status_card.grid(row=4, column=0, columnspan=2, sticky="ew")
         status_frame.columnconfigure(0, weight=1)
         setup_lbl = ttk.Label(
             status_frame,
@@ -12367,7 +12915,8 @@ class HimawariProcessorApp:
         self.clear_cache_button.grid(row=0, column=1, sticky="ew", padx=(4, 0))
 
         area_card, area_frame = self._create_card(advanced, "Output Region (Area Preset)")
-        area_card.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        area_card.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        self._bind_responsive_two_col(advanced, perf_card, paths_card, row=0, breakpoint=840, uniform="adv_cols")
         area_frame.columnconfigure(0, weight=1)
         area_desc = ttk.Label(
             area_frame,
@@ -12393,7 +12942,7 @@ class HimawariProcessorApp:
         ttk.Button(area_frame, text="Interactive Map...", command=self._open_region_picker).grid(row=1, column=2)
 
         preset_card, preset_frame = self._create_card(advanced, "Saved Custom Presets")
-        preset_card.grid(row=2, column=0, columnspan=2, sticky="ew")
+        preset_card.grid(row=3, column=0, columnspan=2, sticky="ew")
         preset_frame.columnconfigure(0, weight=1)
         self.custom_preset_var = tk.StringVar(value="")
         self.custom_preset_box = ttk.Combobox(
@@ -12454,81 +13003,75 @@ class HimawariProcessorApp:
         self.log_text.configure(yscrollcommand=scroll.set)
         self._flush_pending_log_messages()
 
-        # -- Grouped Bottom Action Toolbar ----------------------------------
+        # -- Grouped Bottom Action Toolbar (flow-wraps smoothly on resize) --
         buttons = ttk.Frame(self.root, padding=(14, 4, 14, 12))
         buttons.grid(row=3, column=0, sticky="ew")
         buttons.columnconfigure(0, weight=1)
 
-        primary_bar = ttk.Frame(buttons)
+        primary_bar = _ResponsiveButtonBar(buttons, hgap=6, vgap=5)
         primary_bar.grid(row=0, column=0, sticky="ew")
-        primary_bar.columnconfigure(8, weight=1)
 
-        self.start_button = ttk.Button(
-            primary_bar, text="▶  Start Processing", command=self._start, style="Primary.TButton"
+        self.start_button = primary_bar.add(
+            ttk.Button(primary_bar, text="▶  Start Processing", command=self._start, style="Primary.TButton")
         )
-        self.start_button.grid(row=0, column=0, padx=(0, 6))
-        self.stop_button = ttk.Button(
-            primary_bar, text="■  Stop", command=self._stop_current_task, style="Danger.TButton"
+        self.stop_button = primary_bar.add(
+            ttk.Button(primary_bar, text="■  Stop", command=self._stop_current_task, style="Danger.TButton")
         )
-        self.stop_button.grid(row=0, column=1, padx=(0, 10))
-        self.preview_button = ttk.Button(primary_bar, text="Quick Look", command=self._start_preview)
-        self.preview_button.grid(row=0, column=2, padx=(0, 5))
-        self.true_color_set_button = ttk.Button(
-            primary_bar, text="3 TC Styles", command=self._start_true_color_set
+        self.preview_button = primary_bar.add(
+            ttk.Button(primary_bar, text="Quick Look", command=self._start_preview)
         )
-        self.true_color_set_button.grid(row=0, column=3, padx=(0, 5))
-        self.pick_region_button = ttk.Button(primary_bar, text="Pick Region", command=self._open_region_picker)
-        self.pick_region_button.grid(row=0, column=4, padx=(0, 5))
-        self.compare_button = ttk.Button(primary_bar, text="Compare", command=self._open_style_compare)
-        self.compare_button.grid(row=0, column=5, padx=(0, 5))
-        self.batch_button = ttk.Button(primary_bar, text="Batch...", command=self._open_batch_queue_dialog)
-        self.batch_button.grid(row=0, column=6, padx=(0, 5))
-        self.watch_button = ttk.Button(primary_bar, text="Watch Live...", command=self._open_watch_dialog)
-        self.watch_button.grid(row=0, column=7, padx=(0, 5))
+        self.true_color_set_button = primary_bar.add(
+            ttk.Button(primary_bar, text="3 TC Styles", command=self._start_true_color_set)
+        )
+        self.pick_region_button = primary_bar.add(
+            ttk.Button(primary_bar, text="Pick Region", command=self._open_region_picker)
+        )
+        self.compare_button = primary_bar.add(
+            ttk.Button(primary_bar, text="Compare", command=self._open_style_compare)
+        )
+        self.batch_button = primary_bar.add(
+            ttk.Button(primary_bar, text="Batch...", command=self._open_batch_queue_dialog)
+        )
+        self.watch_button = primary_bar.add(
+            ttk.Button(primary_bar, text="Watch Live...", command=self._open_watch_dialog)
+        )
+        self.open_output_button = primary_bar.add(
+            ttk.Button(primary_bar, text="Open Outputs", command=self._open_output_folder)
+        )
+        self.open_last_button = primary_bar.add(
+            ttk.Button(primary_bar, text="Open Last", command=self._open_last_output)
+        )
+        primary_bar.add(ttk.Button(primary_bar, text="Close", command=self._terminate_app))
+        primary_bar.reflow(1060)
 
-        self.open_output_button = ttk.Button(primary_bar, text="Open Outputs", command=self._open_output_folder)
-        self.open_output_button.grid(row=0, column=9, padx=(6, 0))
-        self.open_last_button = ttk.Button(primary_bar, text="Open Last", command=self._open_last_output)
-        self.open_last_button.grid(row=0, column=10, padx=(6, 0))
-        ttk.Button(primary_bar, text="Close", command=self._terminate_app).grid(row=0, column=11, padx=(10, 0))
-
-        secondary_bar = ttk.Frame(buttons)
+        secondary_bar = _ResponsiveButtonBar(buttons, hgap=5, vgap=4)
         secondary_bar.grid(row=1, column=0, sticky="ew", pady=(6, 0))
-        secondary_bar.columnconfigure(4, weight=1)
 
-        self.check_env_button = ttk.Button(
-            secondary_bar, text="Check Env", style="Small.TButton", command=self._open_environment_check
+        self.check_env_button = secondary_bar.add(
+            ttk.Button(secondary_bar, text="Check Env", style="Small.TButton", command=self._open_environment_check)
         )
-        self.check_env_button.grid(row=0, column=0, padx=(0, 5))
-        self.quick_fix_button = ttk.Button(
-            secondary_bar, text="Quick Fix", style="Small.TButton", command=self._open_environment_fix
+        self.quick_fix_button = secondary_bar.add(
+            ttk.Button(secondary_bar, text="Quick Fix", style="Small.TButton", command=self._open_environment_fix)
         )
-        self.quick_fix_button.grid(row=0, column=1, padx=(0, 5))
-        self.auto_fix_button = ttk.Button(
-            secondary_bar, text="Auto Fix", style="Small.TButton", command=self._open_environment_auto_fix
+        self.auto_fix_button = secondary_bar.add(
+            ttk.Button(secondary_bar, text="Auto Fix", style="Small.TButton", command=self._open_environment_auto_fix)
         )
-        self.auto_fix_button.grid(row=0, column=2, padx=(0, 5))
-        self.test_host_button = ttk.Button(
-            secondary_bar, text="Test Data Host", style="Small.TButton", command=self._start_connectivity_check
+        self.test_host_button = secondary_bar.add(
+            ttk.Button(secondary_bar, text="Test Data Host", style="Small.TButton", command=self._start_connectivity_check)
         )
-        self.test_host_button.grid(row=0, column=3, padx=(0, 5))
-
-        self.copy_paths_button = ttk.Button(
-            secondary_bar, text="Copy Paths", style="Small.TButton", command=self._copy_output_paths
+        self.copy_paths_button = secondary_bar.add(
+            ttk.Button(secondary_bar, text="Copy Paths", style="Small.TButton", command=self._copy_output_paths)
         )
-        self.copy_paths_button.grid(row=0, column=5, padx=(5, 0))
-        self.copy_log_button = ttk.Button(
-            secondary_bar, text="Copy Log", style="Small.TButton", command=self._copy_current_log
+        self.copy_log_button = secondary_bar.add(
+            ttk.Button(secondary_bar, text="Copy Log", style="Small.TButton", command=self._copy_current_log)
         )
-        self.copy_log_button.grid(row=0, column=6, padx=(5, 0))
-        self.copy_error_button = ttk.Button(
-            secondary_bar, text="Copy Error", style="Small.TButton", command=self._copy_error_report
+        self.copy_error_button = secondary_bar.add(
+            ttk.Button(secondary_bar, text="Copy Error", style="Small.TButton", command=self._copy_error_report)
         )
-        self.copy_error_button.grid(row=0, column=7, padx=(5, 0))
-        self.copy_settings_button = ttk.Button(
-            secondary_bar, text="Copy Settings", style="Small.TButton", command=self._copy_last_settings
+        self.copy_settings_button = secondary_bar.add(
+            ttk.Button(secondary_bar, text="Copy Settings", style="Small.TButton", command=self._copy_last_settings)
         )
-        self.copy_settings_button.grid(row=0, column=8, padx=(5, 0))
+        secondary_bar.reflow(1060)
 
         self._install_tooltips()
         self._refresh_mode_state()
@@ -12615,6 +13158,7 @@ class HimawariProcessorApp:
         self.preview_label.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         self._apply_card_styles(list_frame)
         self._apply_card_styles(detail_frame)
+        self._bind_responsive_two_col(recent, list_card, detail_card, row=0, breakpoint=820, weights=(3, 2))
 
     def _set_text_widget(self, widget: tk.Text, text: str) -> None:
         widget.configure(state="normal")
@@ -13103,6 +13647,7 @@ class HimawariProcessorApp:
         self._update_setup_status()
 
     def _update_setup_status(self) -> SetupStatus:
+        time_est: RunTimeEstimate | None = None
         try:
             config = self._read_config()
             setup_status = build_setup_status(config, OUTPUT_DIR, TEMP_DIR)
@@ -13110,6 +13655,7 @@ class HimawariProcessorApp:
             try:
                 summary = build_run_summary(config)
                 self.run_summary_var.set(summary.display_text())
+                time_est = summary.time_estimate
             except Exception:
                 self.run_summary_var.set("")
         except Exception as exc:
@@ -13117,6 +13663,7 @@ class HimawariProcessorApp:
             self.setup_status_var.set(setup_status.display_text())
             self.run_summary_var.set("")
         self._refresh_readiness_pill(setup_status)
+        self._refresh_eta_pill(time_est)
         return setup_status
 
     def _refresh_path_fields(self) -> None:
@@ -13706,6 +14253,7 @@ class HimawariProcessorApp:
                 widget.configure(state=mutable_state)
         self._refresh_mode_state()
         self._refresh_readiness_pill()
+        self._refresh_eta_pill()
 
     def _choose_output_dir(self) -> None:
         global OUTPUT_DIR
@@ -14204,11 +14752,38 @@ class HimawariProcessorApp:
             reg_list.insert("end", rname)
         reg_list.grid(row=1, column=1, sticky="nsew", padx=(10, 0))
 
+        batch_est_var = tk.StringVar(value="")
+
+        def refresh_batch_estimate(_event: object = None) -> None:
+            sel_p = [prod_names[i] for i in prod_list.curselection()]
+            sel_r = [region_names[i] for i in reg_list.curselection()]
+            if not sel_p:
+                batch_est_var.set("Select at least one product to see estimated time.")
+                return
+            try:
+                jobs_preview = himawari_batch.build_product_batch_jobs(
+                    sel_p, regions=sel_r or None, area_presets=AREA_PRESETS
+                )
+                est = estimate_batch_time(base_cfg, jobs_preview, TEMP_DIR)
+                batch_est_var.set(f"{len(jobs_preview)} job(s)  \u2022  Estimated time: {est.format_breakdown()}")
+            except Exception:
+                batch_est_var.set(f"{len(sel_p) * max(1, len(sel_r))} job(s) selected")
+
+        prod_list.bind("<<ListboxSelect>>", refresh_batch_estimate)
+        reg_list.bind("<<ListboxSelect>>", refresh_batch_estimate)
+        refresh_batch_estimate()
+
+        ttk.Label(
+            body,
+            textvariable=batch_est_var,
+            style="Status.TLabel",
+            wraplength=620,
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 2))
         ttk.Label(
             body,
             text="Tip: Ctrl+Click to pick multiple items. Leave Regions unselected to use your current bounds.",
             style="Muted.TLabel",
-        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 8))
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(0, 8))
 
         def start_batch() -> None:
             selected_products = [prod_names[i] for i in prod_list.curselection()]
@@ -14225,20 +14800,27 @@ class HimawariProcessorApp:
             self._launch_batch_jobs(base_cfg, jobs)
 
         footer = ttk.Frame(body)
-        footer.grid(row=3, column=0, columnspan=2, sticky="ew")
+        footer.grid(row=4, column=0, columnspan=2, sticky="ew")
         ttk.Button(footer, text="Cancel", command=dlg.destroy).pack(side="right")
         ttk.Button(footer, text="Start Batch", style="Primary.TButton", command=start_batch).pack(side="right", padx=(0, 8))
 
     def _launch_batch_jobs(self, base_cfg: ProcessorConfig, jobs: list[himawari_batch.BatchJob]) -> None:
+        try:
+            est = estimate_batch_time(base_cfg, jobs, TEMP_DIR)
+            est_sec: float | None = est.total_seconds
+            est_note = f" (Est. {est.format_breakdown()})"
+        except Exception:
+            est_sec = None
+            est_note = ""
         self.progress_var.set(0)
         self.status_var.set(f"Starting batch ({len(jobs)} jobs)")
         self.phase_var.set("Batch")
-        self.progress_eta_estimator.reset()
+        self.progress_eta_estimator.start_run(estimated_total_seconds=est_sec)
         self.cancel_event.clear()
         self._set_running(True)
         self.last_config = base_cfg
         self.run_started_at_utc = utc_timestamp()
-        self._append_log(f"Starting batch render of {len(jobs)} job(s): " + ", ".join(j.label for j in jobs))
+        self._append_log(f"Starting batch render of {len(jobs)} job(s){est_note}: " + ", ".join(j.label for j in jobs))
 
         def worker() -> None:
             def progress(msg: str, cur: int | None, tot: int | None) -> None:
@@ -14523,7 +15105,8 @@ class HimawariProcessorApp:
         self.progress_var.set(0)
         self.status_var.set("Starting")
         self.phase_var.set("Checking")
-        self.progress_eta_estimator.reset()
+        est_sec = preflight.summary.estimated_seconds if preflight.summary else None
+        self.progress_eta_estimator.start_run(estimated_total_seconds=est_sec)
         self.cancel_event.clear()
         self._set_running(True)
         self.last_config = config
@@ -14603,6 +15186,13 @@ class HimawariProcessorApp:
             except Exception:  # noqa: BLE001
                 pass
         self._sash_after_id = None
+        split_after = getattr(self, "_split_resize_after_id", None)
+        if split_after:
+            try:
+                self.root.after_cancel(split_after)
+            except Exception:  # noqa: BLE001
+                pass
+        self._split_resize_after_id = None
         handler = getattr(self, "_log_handler", None)
         if handler is not None:
             LOG.removeHandler(handler)
@@ -14666,11 +15256,18 @@ class HimawariProcessorApp:
             return
 
         style_names = "\n".join(f"  - {label}" for label, _suffix, _overrides in TRUE_COLOR_STYLE_SET)
+        try:
+            tc_est = estimate_true_color_set_time(base, TEMP_DIR)
+            tc_est_line = f"\n\nEstimated time: {tc_est.format_breakdown()}"
+            tc_est_sec: float | None = tc_est.total_seconds
+        except Exception:
+            tc_est_line = ""
+            tc_est_sec = None
         if not messagebox.askokcancel(
             "3 True Color styles",
             "This renders the True Color Reproduction product three times, once "
             "per map style:\n\n"
-            f"{style_names}\n\n"
+            f"{style_names}{tc_est_line}\n\n"
             "Each image is saved with its style in the filename. Start now?",
         ):
             self._append_log("3 True Color styles canceled before processing.")
@@ -14679,7 +15276,7 @@ class HimawariProcessorApp:
         self.progress_var.set(0)
         self.status_var.set("Starting")
         self.phase_var.set("3 True Color styles")
-        self.progress_eta_estimator.reset()
+        self.progress_eta_estimator.start_run(estimated_total_seconds=tc_est_sec)
         self.cancel_event.clear()
         self._set_running(True)
         self.last_config = base
@@ -14760,7 +15357,7 @@ class HimawariProcessorApp:
                 self._quick_fix_update_finished(summary, error)
             elif kind == "progress":
                 message, current, total = payload  # type: ignore[misc]
-                eta_text = self.progress_eta_estimator.update(str(message), current, total)
+                eta_text = self.progress_eta_estimator.format_live_eta(str(message), current, total)
                 self.status_var.set(str(message))
                 self.phase_var.set(format_phase_status(str(message), current, total, eta_text=eta_text))
                 if current is not None and total:

@@ -32,6 +32,7 @@ class InteractiveImageViewer:
         self._photo: Any = None
         self._base_image: Any = None
         self._zoom = 1.0
+        self._fit_mode = True
         self._offset_x = 0.0
         self._offset_y = 0.0
         self._drag_last: tuple[int, int] | None = None
@@ -93,7 +94,7 @@ class InteractiveImageViewer:
             cursor="fleur",
         )
         self.canvas.pack(fill="both", expand=True, padx=12, pady=(4, 12))
-        self.canvas.bind("<Configure>", lambda _e: self._redraw())
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
         self.canvas.bind("<MouseWheel>", self._on_wheel)
         self.canvas.bind("<Button-4>", lambda _e: self.step_zoom(1.15))
         self.canvas.bind("<Button-5>", lambda _e: self.step_zoom(1.0 / 1.15))
@@ -116,9 +117,16 @@ class InteractiveImageViewer:
         self.window.bind("<Destroy>", _cleanup)
         self.window.after_idle(self.fit_to_window)
 
+    def _on_canvas_configure(self, _event: Any = None) -> None:
+        if self._fit_mode:
+            self.fit_to_window()
+        else:
+            self._redraw()
+
     def fit_to_window(self) -> None:
         if self._base_image is None:
             return
+        self._fit_mode = True
         cw = max(200, self.canvas.winfo_width() or 880)
         ch = max(200, self.canvas.winfo_height() or 560)
         iw, ih = self._base_image.size
@@ -128,6 +136,7 @@ class InteractiveImageViewer:
         self._redraw()
 
     def set_zoom(self, factor: float) -> None:
+        self._fit_mode = False
         self._zoom = max(0.15, min(6.0, float(factor)))
         self._redraw()
 
@@ -144,6 +153,7 @@ class InteractiveImageViewer:
     def _on_drag(self, event: Any) -> None:
         if self._drag_last is None:
             return
+        self._fit_mode = False
         dx = event.x - self._drag_last[0]
         dy = event.y - self._drag_last[1]
         self._drag_last = (event.x, event.y)
@@ -214,6 +224,8 @@ class StyleCompareDialog:
 
         self.window = tk.Toplevel(parent_root)
         self.window.title("Compare Outputs (Split Slider)")
+        self.window.geometry(f"{min(1120, target_w + 48)}x{min(840, target_h + 150)}")
+        self.window.minsize(480, 360)
         self.window.transient(parent_root)
         apply_bg(self.window)
         self.window.bind("<Escape>", lambda _e: self.window.destroy())
@@ -235,6 +247,7 @@ class StyleCompareDialog:
 
         body = ttk.Frame(self.window, padding=12)
         body.pack(fill="both", expand=True)
+        self._rendered_box = (0, 0, target_w, target_h)
         self.canvas = tk.Canvas(
             body,
             width=target_w,
@@ -244,13 +257,14 @@ class StyleCompareDialog:
             highlightbackground=ui_colors.get("border_strong", "#334155"),
             cursor="sb_h_double_arrow",
         )
-        self.canvas.pack()
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.bind("<Configure>", lambda _e: self._redraw())
         self.canvas.bind("<ButtonPress-1>", self._on_slide)
         self.canvas.bind("<B1-Motion>", self._on_slide)
 
         footer = ttk.Frame(body)
         footer.pack(fill="x", pady=(10, 0))
-        ttk.Label(footer, text="Drag anywhere across the image to compare.", style="Muted.TLabel").pack(side="left")
+        ttk.Label(footer, text="Drag anywhere across the image to compare. Resize window freely.", style="Muted.TLabel").pack(side="left")
         ttk.Button(footer, text="Close", style="Primary.TButton", command=self.window.destroy).pack(side="right")
 
         def _cleanup(event: Any) -> None:
@@ -270,8 +284,9 @@ class StyleCompareDialog:
     def _on_slide(self, event: Any) -> None:
         if self._left_img is None:
             return
-        w = max(1, self._left_img.width)
-        self._split_ratio = max(0.02, min(0.98, event.x / float(w)))
+        ox, _oy, rw, _rh = getattr(self, "_rendered_box", (0, 0, self._left_img.width, self._left_img.height))
+        w = max(1, rw)
+        self._split_ratio = max(0.02, min(0.98, (event.x - ox) / float(w)))
         self._redraw()
 
     def _redraw(self) -> None:
@@ -279,12 +294,23 @@ class StyleCompareDialog:
             return
         from PIL import Image, ImageTk
 
-        w, h = self._left_img.size
+        src_w, src_h = self._left_img.size
+        cw = max(120, int(self.canvas.winfo_width() or src_w))
+        ch = max(120, int(self.canvas.winfo_height() or src_h))
+        scale = min(cw / float(max(1, src_w)), ch / float(max(1, src_h)))
+        w = max(4, int(round(src_w * scale)))
+        h = max(4, int(round(src_h * scale)))
+        ox = max(0, (cw - w) // 2)
+        oy = max(0, (ch - h) // 2)
+        self._rendered_box = (ox, oy, w, h)
+
         split_x = max(1, min(w - 1, int(round(w * self._split_ratio))))
+        left_fit = self._left_img.resize((w, h), Image.Resampling.BILINEAR) if (w, h) != (src_w, src_h) else self._left_img
+        right_fit = self._right_img.resize((w, h), Image.Resampling.BILINEAR) if (w, h) != (src_w, src_h) else self._right_img
         composite = Image.new("RGB", (w, h))
         try:
-            left_crop = self._left_img.crop((0, 0, split_x, h))
-            right_crop = self._right_img.crop((split_x, 0, w, h))
+            left_crop = left_fit.crop((0, 0, split_x, h))
+            right_crop = right_fit.crop((split_x, 0, w, h))
             try:
                 composite.paste(left_crop, (0, 0))
                 composite.paste(right_crop, (split_x, 0))
@@ -294,9 +320,14 @@ class StyleCompareDialog:
             self._photo = ImageTk.PhotoImage(composite)
         finally:
             composite.close()
+            if left_fit is not self._left_img:
+                left_fit.close()
+            if right_fit is not self._right_img:
+                right_fit.close()
 
         self.canvas.delete("all")
-        self.canvas.create_image(0, 0, image=self._photo, anchor="nw")
-        self.canvas.create_line(split_x, 0, split_x, h, fill="#38bdf8", width=2)
-        self.canvas.create_oval(split_x - 10, h // 2 - 10, split_x + 10, h // 2 + 10, fill="#0f172a", outline="#38bdf8", width=2)
-        self.canvas.create_text(split_x, h // 2, text="<>", fill="#f8fafc", font=("Segoe UI", 8, "bold"))
+        self.canvas.create_image(ox, oy, image=self._photo, anchor="nw")
+        sx = ox + split_x
+        self.canvas.create_line(sx, oy, sx, oy + h, fill="#38bdf8", width=2)
+        self.canvas.create_oval(sx - 10, oy + h // 2 - 10, sx + 10, oy + h // 2 + 10, fill="#0f172a", outline="#38bdf8", width=2)
+        self.canvas.create_text(sx, oy + h // 2, text="<>", fill="#f8fafc", font=("Segoe UI", 8, "bold"))

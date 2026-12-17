@@ -429,49 +429,52 @@ def test_batch_queue_builds_jobs_and_continues_on_error(tmp_path):
 # ---------------------------------------------------------------------------
 # 9. Interactive Tk Viewers (Zoom/Pan Quick Look & Split-Slider Compare)
 # ---------------------------------------------------------------------------
-def test_interactive_viewer_and_compare_dialog_lifecycle(tmp_path):
+@pytest.fixture(scope="module")
+def tk_root():
+    r = tk.Tk()
+    r.withdraw()
+    yield r
+    r.destroy()
+
+
+def test_interactive_viewer_and_compare_dialog_lifecycle(tmp_path, tk_root):
     img1 = tmp_path / "left.png"
     img2 = tmp_path / "right.png"
     Image.new("RGB", (320, 200), (20, 60, 140)).save(img1)
     Image.new("RGB", (320, 200), (200, 60, 20)).save(img2)
 
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        destroyed = {"called": False}
-        iv = viewer.InteractiveImageViewer(
-            root,
-            img1,
-            h.UI_COLORS,
-            h.UI_FONT_FAMILY,
-            h.apply_window_background,
-            on_destroy_cb=lambda: destroyed.__setitem__("called", True),
-        )
-        iv.fit_to_window()
-        iv.step_zoom(1.25)
-        assert iv._zoom > 0
-        iv.window.destroy()
-        root.update_idletasks()
-        assert destroyed["called"] is True
-        assert iv._base_image is None
+    destroyed = {"called": False}
+    iv = viewer.InteractiveImageViewer(
+        tk_root,
+        img1,
+        h.UI_COLORS,
+        h.UI_FONT_FAMILY,
+        h.apply_window_background,
+        on_destroy_cb=lambda: destroyed.__setitem__("called", True),
+    )
+    iv.fit_to_window()
+    iv.step_zoom(1.25)
+    assert iv._zoom > 0
+    iv.window.destroy()
+    tk_root.update_idletasks()
+    assert destroyed["called"] is True
+    assert iv._base_image is None
 
-        cmp_dlg = viewer.StyleCompareDialog(
-            root,
-            img1,
-            img2,
-            h.UI_COLORS,
-            h.UI_FONT_FAMILY,
-            h.apply_window_background,
-            max_dim=400,
-        )
-        cmp_dlg._split_ratio = 0.25
-        cmp_dlg._redraw()
-        cmp_dlg.window.destroy()
-        root.update_idletasks()
-        assert cmp_dlg._left_img is None
-        assert cmp_dlg._right_img is None
-    finally:
-        root.destroy()
+    cmp_dlg = viewer.StyleCompareDialog(
+        tk_root,
+        img1,
+        img2,
+        h.UI_COLORS,
+        h.UI_FONT_FAMILY,
+        h.apply_window_background,
+        max_dim=400,
+    )
+    cmp_dlg._split_ratio = 0.25
+    cmp_dlg._redraw()
+    cmp_dlg.window.destroy()
+    tk_root.update_idletasks()
+    assert cmp_dlg._left_img is None
+    assert cmp_dlg._right_img is None
 
 
 # ---------------------------------------------------------------------------
@@ -559,3 +562,164 @@ def test_tui_new_fields_and_region_preset():
     msg_disk = tui.apply_region_preset_to_state(state, h.AREA_PRESET_FULL_DISK)
     assert "native" in msg_disk
     assert state.values["map_view"] == "native"
+
+
+# ---------------------------------------------------------------------------
+# 11. Time Estimates (Engine, CLI, TUI, GUI) & Responsive Layout Fixes
+# ---------------------------------------------------------------------------
+def test_cache_aware_time_estimates_and_live_eta(tmp_path):
+    cfg = h.replace(
+        h.default_config(),
+        composite_choice="B13 (Infrared Window)",
+        map_view="flat",
+        flat_min_lat=5.0,
+        flat_max_lat=25.0,
+        flat_min_lon=115.0,
+        flat_max_lon=140.0,
+    )
+    est_cold = h.estimate_run_time(cfg, temp_dir=tmp_path)
+    assert est_cold.total_seconds > 0
+    assert est_cold.missing_segments == est_cold.total_segments
+    assert est_cold.cached_segments == 0
+    assert "download" in est_cold.format_breakdown()
+
+    # Pre-populate all required .DAT segments in temp_dir -> download time drops to 0
+    info = h.parse_url(cfg.user_url)
+    dt = datetime.strptime(info.timestamp, "%Y%m%d_%H%M")
+    segs = h.segments_for_flat_bounds(info, cfg)
+    for task in h.make_download_tasks(info, dt, ("B13",), tmp_path, segment_numbers=segs):
+        task.destination.parent.mkdir(parents=True, exist_ok=True)
+        task.destination.write_bytes(b"cached-hsd")
+
+    est_warm = h.estimate_run_time(cfg, temp_dir=tmp_path)
+    assert est_warm.cached_segments == est_warm.total_segments
+    assert est_warm.missing_segments == 0
+    assert est_warm.download_seconds == 0.0
+    assert est_warm.total_seconds < est_cold.total_seconds
+    assert "cached" in est_warm.format_breakdown()
+
+    # 3 TC styles & batch estimates share downloaded segments cleanly
+    tc_est = h.estimate_true_color_set_time(cfg, temp_dir=tmp_path)
+    assert tc_est.frames == 3
+    assert tc_est.total_seconds > 0
+
+    jobs = batch.build_product_batch_jobs(
+        ["B13 (Infrared Window)", "B08 (Water Vapor)"],
+        regions=["Australia"],
+        area_presets=h.AREA_PRESETS,
+    )
+    batch_est = h.estimate_batch_time(cfg, jobs, temp_dir=tmp_path)
+    assert batch_est.frames == 2
+    assert batch_est.total_seconds > 0
+
+    # ProgressEtaEstimator live status during non-numeric phases
+    now = {"t": 100.0}
+    eta = h.ProgressEtaEstimator(clock=lambda: now["t"])
+    eta.start_run(estimated_total_seconds=90.0)
+    assert eta.format_live_eta("Loading", None, None) is None  # captures run start at t=100
+    now["t"] = 115.0
+    live = eta.format_live_eta("Resampling", None, None)
+    assert live is not None
+    assert "elapsed 15s" in live
+    assert "left" in live
+
+
+def test_cli_estimate_flag_and_responsive_widths(capsys):
+    assert cli.main(["--estimate", "--composite", "B13 (Infrared Window)"]) == 0
+    out = capsys.readouterr().out
+    assert "Estimated time:" in out
+
+    with mock.patch("shutil.get_terminal_size", return_value=os.terminal_size((50, 24))):
+        w_narrow = cli.terminal_width()
+        bar_narrow = cli._progress_bar(5, 10)
+    with mock.patch("shutil.get_terminal_size", return_value=os.terminal_size((140, 40))):
+        w_wide = cli.terminal_width()
+        bar_wide = cli._progress_bar(5, 10)
+    assert w_narrow < w_wide
+    assert len(bar_narrow) < len(bar_wide)
+
+
+def test_tui_responsive_dashboard_layout_and_time_estimate(tmp_path):
+    wide = tui.compute_dashboard_layout(32, 120, top=2)
+    assert wide["mode"] == "split"
+    assert wide["nav_w"] >= 36
+    assert wide["right_w"] >= 24
+
+    narrow = tui.compute_dashboard_layout(26, 72, top=2)
+    assert narrow["mode"] == "stacked"
+    assert narrow["summary_h"] == 5
+
+    tiny = tui.compute_dashboard_layout(14, 60, top=2)
+    assert tiny["mode"] == "compact"
+
+    state = tui.TuiState(h)
+    state.output_dir = tmp_path / "out"
+    state.temp_dir = tmp_path / "tmp"
+    summary = tui.build_dashboard_summary(state)
+    assert summary["est_time"].startswith("~")
+    assert "render" in summary["est_detail"]
+
+
+def test_responsive_button_bar_wraps_on_narrow_width(tk_root):
+    holder = tk.Toplevel(tk_root)
+    holder.withdraw()
+    try:
+        bar = h._ResponsiveButtonBar(holder, hgap=6, vgap=5)
+        btns = [bar.add(tk.Button(bar, text=f"Action {i}", width=14)) for i in range(6)]
+        bar.pack(fill="x")
+        holder.update_idletasks()
+
+        bar.reflow(1200)
+        wide_rows = {int(b.grid_info()["row"]) for b in btns}
+        assert wide_rows == {0}
+
+        bar.reflow(260)
+        narrow_rows = {int(b.grid_info()["row"]) for b in btns}
+        assert len(narrow_rows) >= 2
+    finally:
+        holder.destroy()
+
+
+# ---------------------------------------------------------------------------
+# 12. Engine Crash & Speed Regression Fixes (Scene.clear, Satpy TCR, Night Check)
+# ---------------------------------------------------------------------------
+def test_release_scene_like_handles_satpy_scene_without_clear():
+    from satpy import Scene
+
+    scn = Scene()
+    assert not hasattr(scn, "clear")
+    # Must never raise AttributeError on a real Satpy Scene
+    h._release_scene_like(scn)
+    d = {"B13": 123}
+    h._release_scene_like(d)
+    assert d == {}
+
+
+def test_resample_scene_low_ram_clears_dataset_filter_for_uncomputed_composite():
+    from satpy import Scene
+
+    scn = Scene()
+    cfg = h.replace(h.default_config(), map_view="native", resampler="native")
+    with mock.patch.object(scn, "resample", return_value=scn) as mock_resample:
+        h.resample_scene_low_ram(
+            scn,
+            _test_area(),
+            cfg,
+            datasets=["true_color_reproduction", "B03", "B13"],
+        )
+    mock_resample.assert_called_once()
+    # Because true_color_reproduction is not yet in scn._datasets, datasets=None is passed
+    assert mock_resample.call_args.kwargs["datasets"] is None
+
+
+def test_native_night_check_uses_fast_strided_slice_without_resample():
+    # Simulate a 2048x2048 native B03 reflectance DataArray -> should stride without KD-tree resample!
+    raw_b03 = xr.DataArray(np.full((2048, 2048), 55.0, dtype=np.float32), dims=("y", "x"))
+    fake_scene = mock.MagicMock()
+    fake_scene.__getitem__.return_value = raw_b03
+    area = _test_area(2048, 2048)
+
+    is_dark = h.is_visible_dark(fake_scene, area, band="B03", direct_flat_map=False)
+    assert is_dark is False
+    fake_scene.resample.assert_not_called()
+

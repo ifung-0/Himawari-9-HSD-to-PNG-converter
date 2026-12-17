@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -218,10 +219,68 @@ def truncate_middle(text: str, max_len: int) -> str:
     return text[:left] + "\u2026" + text[-right:]
 
 
-def format_progress_bar(current: int | None, total: int | None, width: int = 20) -> str:
-    """Render a crisp Unicode block progress bar for console runs."""
+def terminal_columns(min_w: int = 44, max_w: int = 110) -> int:
+    """Return live terminal width clamped to a clean readable range."""
+    try:
+        cols = int(shutil.get_terminal_size((80, 24)).columns)
+    except Exception:  # noqa: BLE001
+        cols = 80
+    return max(min_w, min(max_w, max(20, cols - 2)))
+
+
+def compute_dashboard_layout(max_y: int, max_x: int, top: int = 2) -> dict[str, Any]:
+    """Compute proportional dashboard geometry for any terminal width/height.
+
+    * Wide terminals (>= 84 cols): side-by-side Navigation (40%) + Active Config (60%).
+    * Narrow terminals (< 84 cols, >= 19 rows): compact live Summary bar on top + Navigation below.
+    * Compact terminals (< 19 rows): full-width Navigation only to maximize rows.
+    """
+    avail_h = max(5, max_y - top - 2)
+    full_w = max(10, max_x - 2)
+    if max_x >= 84 and avail_h >= 8:
+        left_w = max(36, min(58, int(round(max_x * 0.40))))
+        right_x = 1 + left_w + 1
+        right_w = max(24, max_x - right_x - 1)
+        return {
+            "mode": "split",
+            "nav_y": top,
+            "nav_x": 1,
+            "nav_w": left_w,
+            "nav_h": avail_h,
+            "right_y": top,
+            "right_x": right_x,
+            "right_w": right_w,
+            "right_h": avail_h,
+        }
+    if avail_h >= 12:
+        summary_h = 5
+        return {
+            "mode": "stacked",
+            "summary_y": top,
+            "summary_x": 1,
+            "summary_w": full_w,
+            "summary_h": summary_h,
+            "nav_y": top + summary_h,
+            "nav_x": 1,
+            "nav_w": full_w,
+            "nav_h": max(5, avail_h - summary_h),
+        }
+    return {
+        "mode": "compact",
+        "nav_y": top,
+        "nav_x": 1,
+        "nav_w": full_w,
+        "nav_h": avail_h,
+    }
+
+
+def format_progress_bar(current: int | None, total: int | None, width: int | None = None) -> str:
+    """Render a crisp Unicode block progress bar scaled to live terminal width."""
     if current is None or total is None or total <= 0:
         return ""
+    if width is None:
+        cols = terminal_columns(min_w=40, max_w=120)
+        width = max(10, min(30, cols // 4))
     ratio = max(0.0, min(1.0, float(current) / float(total)))
     filled = int(round(ratio * width))
     bar = "\u2588" * filled + "\u2591" * max(0, width - filled)
@@ -512,6 +571,16 @@ def build_dashboard_summary(state: TuiState) -> dict[str, Any]:
         f"\u2022 Dask {v.get('dask_num_workers')} ({v.get('dask_chunk_size')}) \u2022 GPU {gpu_text}"
     )
 
+    est_time = "—"
+    est_detail = "Set a valid scan URL to estimate duration."
+    try:
+        cfg_for_est = state.build_config()
+        est = proc.estimate_run_time(cfg_for_est, temp_dir=state.temp_dir)
+        est_time = est.format_short()
+        est_detail = est.format_breakdown()
+    except Exception:
+        pass
+
     return {
         "status_kind": status_kind,
         "status_label": status_label,
@@ -523,6 +592,8 @@ def build_dashboard_summary(state: TuiState) -> dict[str, Any]:
         "bounds": bounds_summary,
         "overlays": overlays,
         "perf": perf_summary,
+        "est_time": est_time,
+        "est_detail": est_detail,
         "output_dir": str(state.output_dir),
         "temp_dir": str(state.temp_dir),
     }
@@ -540,16 +611,25 @@ def run_processing(state: TuiState) -> None:
     except Exception as exc:  # noqa: BLE001
         print(f"Cannot start: {exc}")
         return
+    est_sec: float | None = None
+    try:
+        est = processor.estimate_run_time(config, temp_dir=state.temp_dir)
+        est_sec = est.total_seconds
+        print(f"Estimated time: {est.format_breakdown()}")
+    except Exception:
+        pass
     eta = processor.ProgressEtaEstimator()
+    eta.start_run(estimated_total_seconds=est_sec)
 
     def progress(message: str, current: int | None, total: int | None) -> None:
-        text = eta.update(message, current, total)
+        text = eta.format_live_eta(message, current, total)
         if current is not None and total:
-            bar = format_progress_bar(current, total, width=18)
+            bar = format_progress_bar(current, total)
             suffix = f" ({text})" if text else ""
             print(f"{bar} [{current}/{total}] {message}{suffix}")
         else:
-            print(f"  \u2022 {message}")
+            suffix = f" ({text})" if text else ""
+            print(f"  \u2022 {message}{suffix}")
 
     print("Starting render. Press Ctrl+C to cancel.\n")
     try:
@@ -576,16 +656,25 @@ def run_true_color_styles(state: TuiState) -> None:
     except Exception as exc:  # noqa: BLE001
         print(f"Cannot start: {exc}")
         return
+    est_sec: float | None = None
+    try:
+        est = processor.estimate_true_color_set_time(base, temp_dir=state.temp_dir)
+        est_sec = est.total_seconds
+        print(f"Estimated total time: {est.format_breakdown()}")
+    except Exception:
+        pass
     eta = processor.ProgressEtaEstimator()
+    eta.start_run(estimated_total_seconds=est_sec)
 
     def progress(message: str, current: int | None, total: int | None) -> None:
-        text = eta.update(message, current, total)
+        text = eta.format_live_eta(message, current, total)
         if current is not None and total:
-            bar = format_progress_bar(current, total, width=18)
+            bar = format_progress_bar(current, total)
             suffix = f" ({text})" if text else ""
             print(f"{bar} [{current}/{total}] {message}{suffix}")
         else:
-            print(f"  \u2022 {message}")
+            suffix = f" ({text})" if text else ""
+            print(f"  \u2022 {message}{suffix}")
 
     print(
         f"Rendering True Color Reproduction in {len(processor.TRUE_COLOR_STYLE_SET)} "
@@ -767,6 +856,21 @@ def _init_colors() -> None:
     curses.init_pair(_CP_BADGE_WARN, curses.COLOR_BLACK,   curses.COLOR_YELLOW)
     curses.init_pair(_CP_BADGE_ERR,  curses.COLOR_WHITE,   curses.COLOR_RED)
     curses.init_pair(_CP_KEY,        curses.COLOR_CYAN,    bg)
+
+
+def _handle_terminal_resize(stdscr: Any) -> None:
+    """Sync curses internal screen buffers after a terminal window resize."""
+    import curses
+
+    try:
+        if hasattr(curses, "resize_term"):
+            curses.resize_term(0, 0)
+    except curses.error:
+        pass
+    try:
+        stdscr.clear()
+    except curses.error:
+        pass
 
 
 def _safe_addstr(win: Any, y: int, x: int, text: str, attr: int = 0) -> None:
@@ -969,6 +1073,7 @@ def _draw_dashboard_right_pane(
     put_kv("Scan", summary["scan"], curses.color_pair(_CP_VALUE) | curses.A_BOLD)
     put_kv("Product", summary["product"], curses.color_pair(_CP_HIGHLIGHT))
     put_kv("Mode", summary["mode"], curses.color_pair(_CP_DIM))
+    put_kv("Est. Time", summary.get("est_detail", summary.get("est_time", "—")), curses.color_pair(_CP_ON) | curses.A_BOLD)
     put_kv("Map View", summary["view"], curses.color_pair(_CP_VALUE))
     put_kv("Bounds", summary["bounds"], curses.color_pair(_CP_DIM) | curses.A_DIM)
 
@@ -1045,11 +1150,51 @@ def _dashboard_menu(
         subtitle = "Keyboard Studio  \u2022  Shares settings with Full GUI"
         top = _draw_header(stdscr, title, subtitle, badge=(badge_text, badge_pair))
 
-        pane_h = max(6, max_y - top - 2)
-        use_split = max_x >= 88
-        left_w = min(46, max(38, max_x // 2 - 2)) if use_split else max(10, max_x - 2)
+        layout = compute_dashboard_layout(max_y, max_x, top=top)
+        nav_y = layout["nav_y"]
+        nav_x = layout["nav_x"]
+        left_w = layout["nav_w"]
+        pane_h = layout["nav_h"]
 
-        _panel(stdscr, top, 1, left_w, pane_h, title="Navigation", border_pair=_CP_BORDER)
+        if layout["mode"] == "stacked":
+            sy = layout["summary_y"]
+            sx = layout["summary_x"]
+            sw = layout["summary_w"]
+            sh = layout["summary_h"]
+            _panel(
+                stdscr,
+                sy,
+                sx,
+                sw,
+                sh,
+                title="Active Summary",
+                right_title=summary.get("est_time", "—"),
+                border_pair=_CP_BORDER,
+            )
+            inner_sw = max(4, sw - 4)
+            _safe_addstr(
+                stdscr,
+                sy + 1,
+                sx + 2,
+                truncate_middle(f"Product: {summary['product']}  ({summary['mode']})", inner_sw),
+                curses.color_pair(_CP_HIGHLIGHT),
+            )
+            _safe_addstr(
+                stdscr,
+                sy + 2,
+                sx + 2,
+                truncate_middle(f"Est. Time: {summary.get('est_detail', summary.get('est_time', '—'))}", inner_sw),
+                curses.color_pair(_CP_ON) | curses.A_BOLD,
+            )
+            _safe_addstr(
+                stdscr,
+                sy + 3,
+                sx + 2,
+                truncate_middle(f"Scan: {summary['scan']}  •  {summary['view']}", inner_sw),
+                curses.color_pair(_CP_DIM),
+            )
+
+        _panel(stdscr, nav_y, nav_x, left_w, pane_h, title="Navigation", border_pair=_CP_BORDER)
 
         inner_h = max(1, pane_h - 2)
         first = 0
@@ -1062,16 +1207,16 @@ def _dashboard_menu(
             if index >= len(items):
                 break
             item = items[index]
-            row = top + 1 + offset
+            row = nav_y + 1 + offset
 
             if is_menu_separator(item):
                 sec = _MENU_SECTION_HEADERS.get(index, "")
                 if sec and inner_w > len(sec) + 5:
                     rule = f" \u2500 {sec} " + "\u2500" * max(0, inner_w - len(sec) - 5)
-                    _safe_addstr(stdscr, row, 2, rule[:inner_w], curses.color_pair(_CP_SECTION))
+                    _safe_addstr(stdscr, row, nav_x + 1, rule[:inner_w], curses.color_pair(_CP_SECTION))
                 else:
                     rule = " " + "\u2500" * max(0, inner_w - 2)
-                    _safe_addstr(stdscr, row, 2, rule[:inner_w], curses.color_pair(_CP_DIM) | curses.A_DIM)
+                    _safe_addstr(stdscr, row, nav_x + 1, rule[:inner_w], curses.color_pair(_CP_DIM) | curses.A_DIM)
                 continue
 
             icon, hotkey = _MENU_DECORATIONS.get(index, (" ", ""))
@@ -1081,29 +1226,34 @@ def _dashboard_menu(
             if is_selected:
                 attr = curses.color_pair(_CP_SELECTED) | curses.A_BOLD
                 line = f" \u25b6 {icon} {item}"
-                _safe_addstr(stdscr, row, 2, " " * inner_w, attr)
-                _safe_addstr(stdscr, row, 2, line[:text_budget], attr)
+                _safe_addstr(stdscr, row, nav_x + 1, " " * inner_w, attr)
+                _safe_addstr(stdscr, row, nav_x + 1, line[:text_budget], attr)
                 if tag and inner_w > len(tag) + 4:
-                    _safe_addstr(stdscr, row, 2 + inner_w - len(tag) - 1, tag, attr)
+                    _safe_addstr(stdscr, row, nav_x + 1 + inner_w - len(tag) - 1, tag, attr)
             else:
                 line = f"   {icon} {item}"
                 row_attr = curses.color_pair(_CP_HIGHLIGHT) if index == 9 else curses.color_pair(_CP_DIM)
-                _safe_addstr(stdscr, row, 2, line[:text_budget], row_attr)
+                _safe_addstr(stdscr, row, nav_x + 1, line[:text_budget], row_attr)
                 if tag and inner_w > len(tag) + 4:
                     _safe_addstr(
                         stdscr,
                         row,
-                        2 + inner_w - len(tag) - 1,
+                        nav_x + 1 + inner_w - len(tag) - 1,
                         tag,
                         curses.color_pair(_CP_DIM) | curses.A_DIM,
                     )
 
-        _draw_scrollbar(stdscr, top + 1, 1 + left_w - 1, inner_h, len(items), inner_h, first)
+        _draw_scrollbar(stdscr, nav_y + 1, nav_x + left_w - 1, inner_h, len(items), inner_h, first)
 
-        if use_split:
-            right_x = 1 + left_w + 1
-            right_w = max(10, max_x - right_x - 1)
-            _draw_dashboard_right_pane(stdscr, top, right_x, right_w, pane_h, summary)
+        if layout["mode"] == "split":
+            _draw_dashboard_right_pane(
+                stdscr,
+                layout["right_y"],
+                layout["right_x"],
+                layout["right_w"],
+                layout["right_h"],
+                summary,
+            )
 
         hints = [
             ("\u2191\u2193", "Move"),
@@ -1124,6 +1274,7 @@ def _dashboard_menu(
 
         key = stdscr.getch()
         if key == curses.KEY_RESIZE:
+            _handle_terminal_resize(stdscr)
             continue
         if key in (curses.KEY_UP, ord("k")):
             pos = step_menu_index(items, pos, -1)
@@ -1247,6 +1398,7 @@ def _menu(
 
         key = stdscr.getch()
         if key == curses.KEY_RESIZE:
+            _handle_terminal_resize(stdscr)
             continue
 
         if filtering:
@@ -1580,6 +1732,7 @@ def _settings_screen(stdscr: Any, state: TuiState, title: str, fields: list[Fiel
 
         key = stdscr.getch()
         if key == curses.KEY_RESIZE:
+            _handle_terminal_resize(stdscr)
             continue
         if key in (curses.KEY_UP, ord("k")):
             pos = (pos - 1) % len(fields)
@@ -1724,8 +1877,27 @@ def run_batch_products(state: TuiState, products: list[str], regions: list[str] 
         regions=regions,
         area_presets=proc.AREA_PRESETS,
     )
+    est_sec: float | None = None
+    try:
+        est = proc.estimate_batch_time(cfg, jobs, temp_dir=state.temp_dir)
+        est_sec = est.total_seconds
+        print(f"Estimated total batch time: {est.format_breakdown()}")
+    except Exception:
+        pass
+    eta = proc.ProgressEtaEstimator()
+    eta.start_run(estimated_total_seconds=est_sec)
+
+    def batch_progress(message: str, current: int | None, total: int | None) -> None:
+        text = eta.format_live_eta(message, current, total)
+        bar = format_progress_bar(current, total)
+        suffix = f" ({text})" if text else ""
+        if bar:
+            print(f"  {bar}  {message}{suffix}", flush=True)
+        else:
+            print(f"  {message}{suffix}", flush=True)
+
     print(f"Starting batch render of {len(jobs)} job(s)...\n")
-    res = proc.run_batch_render(cfg, jobs, progress=_console_progress)
+    res = proc.run_batch_render(cfg, jobs, progress=batch_progress)
     print(f"\nBatch finished: {len(res.outputs)} output(s), {len(res.errors)} error(s).")
     for out in res.outputs:
         print(f"  {out}")
@@ -1803,6 +1975,7 @@ def _review_screen(stdscr: Any, state: TuiState) -> None:
     summary = build_dashboard_summary(state)
     lines: list[tuple[str, int]] = []
     lines.append((f"  Status: {summary['status_label']} \u2014 {summary['status_detail']}", _CP_STATUS if summary["status_kind"] == "ok" else (_CP_WARN if summary["status_kind"] == "warn" else _CP_ERROR)))
+    lines.append((f"  Estimated time: {summary.get('est_detail', summary.get('est_time', '—'))}", _CP_ON))
     lines.append((f"  Output folder: {state.output_dir}", _CP_VALUE))
     lines.append((f"  Temp folder:   {state.temp_dir}", _CP_VALUE))
     lines.append(("", 0))
@@ -1876,6 +2049,7 @@ def _review_screen(stdscr: Any, state: TuiState) -> None:
         stdscr.refresh()
         key = stdscr.getch()
         if key == curses.KEY_RESIZE:
+            _handle_terminal_resize(stdscr)
             continue
         if key in (curses.KEY_UP, ord("k")):
             pos = max(0, pos - 1)
@@ -1932,6 +2106,7 @@ def _confirm(stdscr: Any, question: str) -> bool:
 
         key = stdscr.getch()
         if key == curses.KEY_RESIZE:
+            _handle_terminal_resize(stdscr)
             continue
         if key in (curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_UP, curses.KEY_DOWN, ord("\t"), ord("h"), ord("l")):
             choice = 1 - choice
@@ -1949,12 +2124,13 @@ def _run_external(stdscr: Any, action: Callable[[], None]) -> None:
 
     curses.def_prog_mode()
     curses.endwin()
-    print("\n" + "\u2500" * 64)
+    rule = "\u2500" * terminal_columns()
+    print("\n" + rule)
     try:
         action()
     except Exception as exc:  # noqa: BLE001
         print(f"\nError: {exc}")
-    print("\u2500" * 64)
+    print(rule)
     try:
         input("\nPress Enter to return to the TUI...")
     except (EOFError, KeyboardInterrupt):

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
+import textwrap
 from dataclasses import fields
 from pathlib import Path
 from typing import Any
@@ -52,12 +54,32 @@ def _c(text: str, code: str) -> str:
     return f"\033[{code}m{text}\033[0m"
 
 
-def _progress_bar(current: int, total: int, width: int = 18) -> str:
+def terminal_width(min_w: int = 44, max_w: int = 108) -> int:
+    """Return live terminal width clamped to a clean readable band."""
+    try:
+        cols = int(shutil.get_terminal_size((80, 24)).columns)
+    except Exception:  # noqa: BLE001
+        cols = 80
+    return max(min_w, min(max_w, max(24, cols - 2)))
+
+
+def _progress_bar(current: int, total: int, width: int | None = None) -> str:
     if total <= 0:
         return ""
+    if width is None:
+        cols = terminal_width(min_w=40, max_w=120)
+        width = max(10, min(32, cols // 4))
     ratio = max(0.0, min(1.0, float(current) / float(total)))
     filled = int(round(ratio * width))
     return "[" + ("#" * filled) + ("-" * max(0, width - filled)) + f"] {int(round(ratio * 100)):3d}%"
+
+
+def format_time_estimate_line(config: processor.ProcessorConfig) -> str:
+    """Return a concise pre-run time estimate breakdown for ``config``."""
+    try:
+        return processor.estimate_run_time(config).format_breakdown()
+    except Exception:
+        return "unavailable"
 
 
 def yes_no(value: bool) -> str:
@@ -98,6 +120,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--menu", action="store_true", help="Open the interactive CLI menu.")
     parser.add_argument("--run", action="store_true", help="Run once with the provided options.")
+    parser.add_argument("--estimate", action="store_true", help="Print the pre-run summary and estimated duration, then exit.")
     parser.add_argument(
         "--true-color-set",
         action="store_true",
@@ -386,14 +409,17 @@ def config_from_args(args: argparse.Namespace) -> processor.ProcessorConfig:
 
 
 def print_config(config: processor.ProcessorConfig) -> None:
+    width = terminal_width()
+    rule = "-" * width
     print()
     title = "Current settings"
     print(_c(title, "1;36"))
-    print(_c("-" * 64, "36"))
+    print(_c(rule, "36"))
     print(_c("  Source & Product", "1;35"))
     print(f"    URL:                {config.user_url}")
     print(f"    Mode:               {_c(config.mode, '1')}")
     print(f"    Composite/Band:     {_c(config.composite_choice, '33')}")
+    print(f"    Estimated time:     {_c(format_time_estimate_line(config), '1;32')}")
     print(f"    Hours back:         {config.hours_back}")
     print(f"    Interval minutes:   {config.interval_minutes}")
     print(f"    FPS:                {config.fps}")
@@ -448,7 +474,7 @@ def print_config(config: processor.ProcessorConfig) -> None:
     print(f"    RAM limit GiB:      {config.ram_limit_gb}")
     print(f"    Output folder:      {processor.OUTPUT_DIR}")
     print(f"    Temp folder:        {processor.TEMP_DIR} (max cache: {config.max_temp_cache_gb:g} GiB)")
-    print(_c("-" * 64, "36"))
+    print(_c(rule, "36"))
 
 
 def prompt_text(label: str, current: str) -> str:
@@ -622,16 +648,27 @@ def run_environment_check() -> int:
 
 def run_processor(config: processor.ProcessorConfig) -> list[Path]:
     processor.validate_configuration(config)
+    est_sec: float | None = None
+    try:
+        est = processor.estimate_run_time(config)
+        est_sec = est.total_seconds
+        print(_c(f"Estimated time: {est.format_breakdown()}", "1;32"))
+    except Exception:
+        pass
     eta_estimator = processor.ProgressEtaEstimator()
+    eta_estimator.start_run(estimated_total_seconds=est_sec)
 
     def progress(message: str, current: int | None, total: int | None) -> None:
         eta_text = eta_estimator.update(message, current, total)
+        if not eta_text and (current is None or not total):
+            eta_text = eta_estimator.format_live_eta(message, current, total)
         if current is not None and total:
             bar = _progress_bar(current, total)
             suffix = f" ({eta_text})" if eta_text else ""
             print(f"{_c(bar, '36')} [{current}/{total}] {message}{suffix}")
         else:
-            print(message)
+            suffix = f" ({eta_text})" if eta_text else ""
+            print(f"{message}{suffix}")
 
     outputs = processor.run(config, progress=progress)
     print()
@@ -644,16 +681,27 @@ def run_processor(config: processor.ProcessorConfig) -> list[Path]:
 def run_true_color_styles(config: processor.ProcessorConfig) -> list[Path]:
     """Render True Color Reproduction across all three map-style cells
     (native round disk / standard flat map / Zoom Earth-style flat map)."""
+    est_sec: float | None = None
+    try:
+        est = processor.estimate_true_color_set_time(config)
+        est_sec = est.total_seconds
+        print(_c(f"Estimated total time: {est.format_breakdown()}", "1;32"))
+    except Exception:
+        pass
     eta_estimator = processor.ProgressEtaEstimator()
+    eta_estimator.start_run(estimated_total_seconds=est_sec)
 
     def progress(message: str, current: int | None, total: int | None) -> None:
         eta_text = eta_estimator.update(message, current, total)
+        if not eta_text and (current is None or not total):
+            eta_text = eta_estimator.format_live_eta(message, current, total)
         if current is not None and total:
             bar = _progress_bar(current, total)
             suffix = f" ({eta_text})" if eta_text else ""
             print(f"{_c(bar, '36')} [{current}/{total}] {message}{suffix}")
         else:
-            print(message)
+            suffix = f" ({eta_text})" if eta_text else ""
+            print(f"{message}{suffix}")
 
     count = len(processor.TRUE_COLOR_STYLE_SET)
     print(
@@ -670,32 +718,43 @@ def run_true_color_styles(config: processor.ProcessorConfig) -> list[Path]:
 
 def interactive_menu(config: processor.ProcessorConfig) -> int:
     while True:
+        width = terminal_width()
+        eq_rule = "=" * width
+        dash_rule = "-" * width
         banner = f"{processor.app_version_label()} CLI"
         view_desc = (
             f"flat ({processor.output_quality_for_resolution(config.flat_resolution_deg)})"
             if processor.is_flat_map(config)
             else "native disk"
         )
-        print()
-        print(_c("=" * 64, "36"))
-        print(_c(f"  {banner}", "1;36"))
-        print(
-            _c(
-                f"  {config.composite_choice} | {config.mode} | {view_desc} | RAM {config.ram_limit_gb:g} GiB",
-                "2",
-            )
+        try:
+            est_short = processor.estimate_run_time(config).format_short()
+        except Exception:
+            est_short = "—"
+        summary_line = (
+            f"{config.composite_choice} | {config.mode} | {view_desc} | "
+            f"RAM {config.ram_limit_gb:g} GiB | Est. {est_short}"
         )
-        print(_c("=" * 64, "36"))
+        print()
+        print(_c(eq_rule, "36"))
+        print(_c(f"  {banner}", "1;36"))
+        for wrapped in textwrap.wrap(summary_line, width=max(32, width - 4)):
+            print(_c(f"  {wrapped}", "2"))
+        print(_c(eq_rule, "36"))
         print(f"  {_c('1.', '1;36')} Review current settings")
         print(f"  {_c('2.', '1;36')} Edit basic settings")
         print(f"  {_c('3.', '1;36')} Edit advanced settings")
         print(f"  {_c('4.', '1;36')} Check environment")
-        print(f"  {_c('5.', '1;32')} Run processor")
+        print(f"  {_c('5.', '1;32')} Run processor ({est_short})")
         print(f"  {_c('6.', '1;33')} Render 3 true color styles (native / flat / Zoom Earth)")
         print(f"  {_c('7.', '1;36')} Update program (from GitHub main branch)")
         print(f"  {_c('8.', '2')} Exit  (or q)")
-        print(_c("  Tools: [b] Browse AWS scans  [p] Region preset  [t] Center storm  [c] Clear cache", "2"))
-        print(_c("-" * 64, "2"))
+        for wrapped_tools in textwrap.wrap(
+            "Tools: [b] Browse AWS scans  [p] Region preset  [t] Center storm  [c] Clear cache",
+            width=max(32, width - 4),
+        ):
+            print(_c(f"  {wrapped_tools}", "2"))
+        print(_c(dash_rule, "2"))
         try:
             choice = input("Choose an option: ").strip().lower()
         except (EOFError, KeyboardInterrupt):
@@ -833,6 +892,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(_c(summary, "1;32"))
 
+    if getattr(args, "estimate", False):
+        summary = processor.build_run_summary(config)
+        print(summary.display_text())
+        return 0
+
     if args.check_env:
         code = run_environment_check()
         if code != 0 and not args.run and not args.menu:
@@ -844,7 +908,15 @@ def main(argv: list[str] | None = None) -> int:
             regions=list(args.batch_regions) if getattr(args, "batch_regions", None) else None,
             area_presets=processor.AREA_PRESETS,
         )
+        est_sec: float | None = None
+        try:
+            est = processor.estimate_batch_time(config, jobs)
+            est_sec = est.total_seconds
+            print(_c(f"Estimated total batch time: {est.format_breakdown()}", "1;32"))
+        except Exception:
+            pass
         eta_estimator = processor.ProgressEtaEstimator()
+        eta_estimator.start_run(estimated_total_seconds=est_sec)
 
         def batch_progress(message: str, current: int | None, total: int | None) -> None:
             eta_text = eta_estimator.update(message, current, total)

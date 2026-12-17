@@ -453,7 +453,7 @@ class HimawariSimpleApp(h.HimawariProcessorApp):
             self._ui_theme = h.load_ui_theme_preference()
         h.apply_modern_theme(self.root, self._ui_theme)
         self.root.title(f"{APP_DISPLAY_NAME} (Simple) v{APP_VERSION}")
-        h.fit_window_geometry(self.root, 1080, 840, 820, 600)
+        h.fit_window_geometry(self.root, 1080, 840, 600, 480)
         self.root.bind("<F1>", lambda _e: self._open_help_window())
 
         self.root.columnconfigure(0, weight=1)
@@ -510,6 +510,17 @@ class HimawariSimpleApp(h.HimawariProcessorApp):
 
         header_tools = ttk.Frame(header, style="Header.TFrame")
         header_tools.grid(row=0, column=1, sticky="e")
+        self._eta_pill = tk.Label(
+            header_tools,
+            text="\u23f1 Est. —",
+            font=(h.UI_FONT_FAMILY, 9, "bold"),
+            padx=10,
+            pady=3,
+            background=h.UI_COLORS["header_btn_bg"],
+            foreground=h.UI_COLORS["header_fg"],
+            relief="flat",
+        )
+        self._eta_pill.grid(row=0, column=0, padx=(0, 8))
         self._readiness_pill = tk.Label(
             header_tools,
             text="● Ready",
@@ -520,22 +531,23 @@ class HimawariSimpleApp(h.HimawariProcessorApp):
             foreground=h.UI_COLORS["success_fg"],
             relief="flat",
         )
-        self._readiness_pill.grid(row=0, column=0, padx=(0, 12))
+        self._readiness_pill.grid(row=0, column=1, padx=(0, 10))
         self.theme_toggle_button = ttk.Button(
             header_tools,
             text="☀ Light" if self._ui_theme == "dark" else "🌙 Dark",
             style="Header.TButton",
             command=self._toggle_ui_theme,
         )
-        self.theme_toggle_button.grid(row=0, column=1, padx=(0, 8))
+        self.theme_toggle_button.grid(row=0, column=2, padx=(0, 8))
         self.update_app_button = ttk.Button(
             header_tools, text="Update App", style="Header.TButton", command=self._update_from_github
         )
-        self.update_app_button.grid(row=0, column=2, padx=(0, 6))
+        self.update_app_button.grid(row=0, column=3, padx=(0, 6))
         self.help_button = ttk.Button(
             header_tools, text="Help (?)", style="Header.TButton", command=self._open_help_window
         )
-        self.help_button.grid(row=0, column=3)
+        self.help_button.grid(row=0, column=4)
+        self._bind_responsive_header(header, brand_box, header_tools, breakpoint=860)
 
         # -- Main Split Workspace (Scrollable Tabs + Activity Log) ----------
         self.main_pane = ttk.PanedWindow(self.root, orient="vertical")
@@ -695,11 +707,12 @@ class HimawariSimpleApp(h.HimawariProcessorApp):
         )
         self.timelapse_format_box.grid(row=2, column=3, sticky="ew", pady=(2, 4))
 
-        # Card 4: Map Style, Overlays & Region
+        # Card 4: Map Style, Overlays & Region (row=3 leaves row 2 free when Cards 2 & 3 stack)
         options_card, options_frame = self._create_card(
             parent, "4. Map Style, Overlays & Region", "Projection, Quality, Labels, Borders & Tracks"
         )
-        options_card.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        options_card.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        self._bind_responsive_two_col(parent, product_card, mode_card, row=1, breakpoint=820, uniform="simple_setup_cols")
         options_frame.columnconfigure(0, weight=3)
         options_frame.columnconfigure(1, weight=2)
         options_frame.columnconfigure(2, weight=3)
@@ -853,33 +866,34 @@ class HimawariSimpleApp(h.HimawariProcessorApp):
             row=8, column=0, columnspan=3, sticky="ew", pady=(8, 8)
         )
 
-        # Flat-map region bounds
+        # Flat-map region bounds (responsive grid so entries scale smoothly)
         region_bar = ttk.Frame(options_frame)
         region_bar.grid(row=9, column=0, columnspan=3, sticky="ew")
-        region_bar.columnconfigure(9, weight=1)
+        for col in (2, 4, 6, 8):
+            region_bar.columnconfigure(col, weight=1)
         ttk.Label(region_bar, text="Flat-Map Region:", style="Field.TLabel").grid(
-            row=0, column=0, sticky="w", padx=(0, 10)
+            row=0, column=0, sticky="w", padx=(0, 8)
         )
         ttk.Label(region_bar, text="Min Lat:", style="Muted.TLabel").grid(row=0, column=1, padx=(0, 4))
-        self.flat_min_lat_entry = ttk.Entry(region_bar, textvariable=self.flat_min_lat_var, width=8)
-        self.flat_min_lat_entry.grid(row=0, column=2, padx=(0, 10))
+        self.flat_min_lat_entry = ttk.Entry(region_bar, textvariable=self.flat_min_lat_var, width=6)
+        self.flat_min_lat_entry.grid(row=0, column=2, sticky="ew", padx=(0, 8))
         ttk.Label(region_bar, text="Max Lat:", style="Muted.TLabel").grid(row=0, column=3, padx=(0, 4))
-        self.flat_max_lat_entry = ttk.Entry(region_bar, textvariable=self.flat_max_lat_var, width=8)
-        self.flat_max_lat_entry.grid(row=0, column=4, padx=(0, 10))
+        self.flat_max_lat_entry = ttk.Entry(region_bar, textvariable=self.flat_max_lat_var, width=6)
+        self.flat_max_lat_entry.grid(row=0, column=4, sticky="ew", padx=(0, 8))
         ttk.Label(region_bar, text="Min Lon:", style="Muted.TLabel").grid(row=0, column=5, padx=(0, 4))
-        self.flat_min_lon_entry = ttk.Entry(region_bar, textvariable=self.flat_min_lon_var, width=8)
-        self.flat_min_lon_entry.grid(row=0, column=6, padx=(0, 10))
+        self.flat_min_lon_entry = ttk.Entry(region_bar, textvariable=self.flat_min_lon_var, width=6)
+        self.flat_min_lon_entry.grid(row=0, column=6, sticky="ew", padx=(0, 8))
         ttk.Label(region_bar, text="Max Lon:", style="Muted.TLabel").grid(row=0, column=7, padx=(0, 4))
-        self.flat_max_lon_entry = ttk.Entry(region_bar, textvariable=self.flat_max_lon_var, width=8)
-        self.flat_max_lon_entry.grid(row=0, column=8, padx=(0, 12))
+        self.flat_max_lon_entry = ttk.Entry(region_bar, textvariable=self.flat_max_lon_var, width=6)
+        self.flat_max_lon_entry.grid(row=0, column=8, sticky="ew", padx=(0, 10))
         self.region_pick_button = ttk.Button(
             region_bar, text="Interactive Map...", command=self._open_region_picker
         )
-        self.region_pick_button.grid(row=0, column=10, sticky="e")
+        self.region_pick_button.grid(row=0, column=9, sticky="e")
 
         # Card 5: Readiness & Setup Status
         status_card, status_frame = self._create_card(parent, "5. Readiness & Setup Status")
-        status_card.grid(row=3, column=0, columnspan=2, sticky="ew")
+        status_card.grid(row=4, column=0, columnspan=2, sticky="ew")
         status_frame.columnconfigure(0, weight=1)
         setup_lbl = ttk.Label(
             status_frame,
@@ -1118,76 +1132,70 @@ class HimawariSimpleApp(h.HimawariProcessorApp):
         buttons.grid(row=3, column=0, sticky="ew")
         buttons.columnconfigure(0, weight=1)
 
-        primary_bar = ttk.Frame(buttons)
+        primary_bar = h._ResponsiveButtonBar(buttons, hgap=6, vgap=5)
         primary_bar.grid(row=0, column=0, sticky="ew")
-        primary_bar.columnconfigure(6, weight=1)
 
-        self.start_button = ttk.Button(
-            primary_bar, text="▶  Start Processing", command=self._start, style="Primary.TButton"
+        self.start_button = primary_bar.add(
+            ttk.Button(primary_bar, text="▶  Start Processing", command=self._start, style="Primary.TButton")
         )
-        self.start_button.grid(row=0, column=0, padx=(0, 6))
-        self.stop_button = ttk.Button(
-            primary_bar,
-            text="■  Stop",
-            command=self._stop_current_task,
-            style="Danger.TButton",
-            state="disabled",
+        self.stop_button = primary_bar.add(
+            ttk.Button(
+                primary_bar,
+                text="■  Stop",
+                command=self._stop_current_task,
+                style="Danger.TButton",
+                state="disabled",
+            )
         )
-        self.stop_button.grid(row=0, column=1, padx=(0, 10))
-        self.preview_button = ttk.Button(primary_bar, text="Quick Look", command=self._start_preview)
-        self.preview_button.grid(row=0, column=2, padx=(0, 6))
-        self.true_color_set_button = ttk.Button(
-            primary_bar, text="3 TC Styles", command=self._start_true_color_set
+        self.preview_button = primary_bar.add(
+            ttk.Button(primary_bar, text="Quick Look", command=self._start_preview)
         )
-        self.true_color_set_button.grid(row=0, column=3, padx=(0, 6))
-        self.pick_region_button = ttk.Button(primary_bar, text="Pick Region", command=self._open_region_picker)
-        self.pick_region_button.grid(row=0, column=4, padx=(0, 6))
-        self.compare_button = ttk.Button(primary_bar, text="Compare", command=self._open_style_compare)
-        self.compare_button.grid(row=0, column=5, padx=(0, 6))
+        self.true_color_set_button = primary_bar.add(
+            ttk.Button(primary_bar, text="3 TC Styles", command=self._start_true_color_set)
+        )
+        self.pick_region_button = primary_bar.add(
+            ttk.Button(primary_bar, text="Pick Region", command=self._open_region_picker)
+        )
+        self.compare_button = primary_bar.add(
+            ttk.Button(primary_bar, text="Compare", command=self._open_style_compare)
+        )
+        self.open_output_button = primary_bar.add(
+            ttk.Button(primary_bar, text="Open Outputs", command=self._open_output_folder)
+        )
+        self.open_last_button = primary_bar.add(
+            ttk.Button(primary_bar, text="Open Last", command=self._open_last_output)
+        )
+        primary_bar.add(ttk.Button(primary_bar, text="Close", command=self._terminate_app))
+        primary_bar.reflow(1000)
 
-        self.open_output_button = ttk.Button(primary_bar, text="Open Outputs", command=self._open_output_folder)
-        self.open_output_button.grid(row=0, column=7, padx=(6, 0))
-        self.open_last_button = ttk.Button(primary_bar, text="Open Last", command=self._open_last_output)
-        self.open_last_button.grid(row=0, column=8, padx=(6, 0))
-        ttk.Button(primary_bar, text="Close", command=self._terminate_app).grid(row=0, column=9, padx=(10, 0))
-
-        secondary_bar = ttk.Frame(buttons)
+        secondary_bar = h._ResponsiveButtonBar(buttons, hgap=5, vgap=4)
         secondary_bar.grid(row=1, column=0, sticky="ew", pady=(6, 0))
-        secondary_bar.columnconfigure(4, weight=1)
 
-        self.check_env_button = ttk.Button(
-            secondary_bar, text="Check Env", style="Small.TButton", command=self._open_environment_check
+        self.check_env_button = secondary_bar.add(
+            ttk.Button(secondary_bar, text="Check Env", style="Small.TButton", command=self._open_environment_check)
         )
-        self.check_env_button.grid(row=0, column=0, padx=(0, 5))
-        self.quick_fix_button = ttk.Button(
-            secondary_bar, text="Quick Fix", style="Small.TButton", command=self._open_environment_fix
+        self.quick_fix_button = secondary_bar.add(
+            ttk.Button(secondary_bar, text="Quick Fix", style="Small.TButton", command=self._open_environment_fix)
         )
-        self.quick_fix_button.grid(row=0, column=1, padx=(0, 5))
-        self.auto_fix_button = ttk.Button(
-            secondary_bar, text="Auto Fix", style="Small.TButton", command=self._open_environment_auto_fix
+        self.auto_fix_button = secondary_bar.add(
+            ttk.Button(secondary_bar, text="Auto Fix", style="Small.TButton", command=self._open_environment_auto_fix)
         )
-        self.auto_fix_button.grid(row=0, column=2, padx=(0, 5))
-        self.test_host_button = ttk.Button(
-            secondary_bar, text="Test Data Host", style="Small.TButton", command=self._start_connectivity_check
+        self.test_host_button = secondary_bar.add(
+            ttk.Button(secondary_bar, text="Test Data Host", style="Small.TButton", command=self._start_connectivity_check)
         )
-        self.test_host_button.grid(row=0, column=3, padx=(0, 5))
-
-        self.copy_paths_button = ttk.Button(
-            secondary_bar, text="Copy Paths", style="Small.TButton", command=self._copy_output_paths
+        self.copy_paths_button = secondary_bar.add(
+            ttk.Button(secondary_bar, text="Copy Paths", style="Small.TButton", command=self._copy_output_paths)
         )
-        self.copy_paths_button.grid(row=0, column=5, padx=(5, 0))
-        self.copy_log_button = ttk.Button(
-            secondary_bar, text="Copy Log", style="Small.TButton", command=self._copy_current_log
+        self.copy_log_button = secondary_bar.add(
+            ttk.Button(secondary_bar, text="Copy Log", style="Small.TButton", command=self._copy_current_log)
         )
-        self.copy_log_button.grid(row=0, column=6, padx=(5, 0))
-        self.copy_error_button = ttk.Button(
-            secondary_bar, text="Copy Error", style="Small.TButton", command=self._copy_error_report
+        self.copy_error_button = secondary_bar.add(
+            ttk.Button(secondary_bar, text="Copy Error", style="Small.TButton", command=self._copy_error_report)
         )
-        self.copy_error_button.grid(row=0, column=7, padx=(5, 0))
-        self.copy_settings_button = ttk.Button(
-            secondary_bar, text="Copy Settings", style="Small.TButton", command=self._copy_last_settings
+        self.copy_settings_button = secondary_bar.add(
+            ttk.Button(secondary_bar, text="Copy Settings", style="Small.TButton", command=self._copy_last_settings)
         )
-        self.copy_settings_button.grid(row=0, column=8, padx=(5, 0))
+        secondary_bar.reflow(1000)
 
     # ---- colour choosers (save on pick, like the full GUI) ------------------
     def _choose_label_color(self) -> None:
