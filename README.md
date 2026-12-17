@@ -5,7 +5,7 @@ AWS S3, processes them with Satpy, and writes PNG, JPEG, WebP, or GeoTIFF
 images — or GIF/MP4 timelapses. The pipeline is designed for a conservative
 10 GiB memory budget, with defaults that favor lower peak RAM over speed.
 
-> **Current build:** `2026.08.10.00` — see [What's New](#whats-new) at the
+> **Current build:** `2026.12.17.00` — see [What's New](#whats-new) at the
 > bottom of this file for the latest changes.
 
 ---
@@ -285,7 +285,7 @@ python check_environment.py --auto
 checkenv.bat
 ```
 
-Expected current version: **`2026.08.10.00`**. If `--version` shows an older
+Expected current version: **`2026.12.17.00`**. If `--version` shows an older
 value, the machine is not running the latest update. If `--plain` reports a
 different Python than the one used to launch the GUI, use `himawari.bat` so the
 same Python environment is selected.
@@ -579,10 +579,10 @@ python himawari_cli.py --version
 python check_environment.py --plain
 ```
 
-Current fixed build: **`2026.08.10.00`**. Processing logs should include:
+Current fixed build: **`2026.12.17.00`**. Processing logs should include:
 
 ```
-App version: 2026.08.10.00
+App version: 2026.12.17.00
 ```
 
 This build accepts Himawari-8 and Himawari-9 raw HSD file names and NOAA S3
@@ -699,7 +699,7 @@ executable shown by the checker when installing or launching the app.
 ### Wrong version or old files
 
 **Symptom:** a friend says the fix is installed, but logs do not show
-`App version: 2026.08.10.00`.
+`App version: 2026.12.17.00`.
 
 **Likely cause:** their folder is still on an old commit, or they downloaded a
 ZIP before the latest push.
@@ -1094,7 +1094,7 @@ reader dependencies.
 
 ## What's New
 
-### 2026.08.10.00 — Complete UI Redesign, Modular `himawari/` Package & 10 Studio Features
+### 2026.12.17.00 — Complete UI Redesign, Modular `himawari/` Package & 10 Studio Features
 
 - **Dark / Light Studio UI Overhaul across every program:**
   - **Full & Simple GUIs:** Elevated card surfaces, persistent **Dark / Light**
